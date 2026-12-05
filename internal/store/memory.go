@@ -29,6 +29,15 @@ type MemoryRepository struct {
 	methods          map[string]domain.PaymentMethod
 	attempts         map[string]domain.PaymentAttempt
 	attemptsByIntent map[string][]string
+	idempotency      map[string]idempotencyRecord
+}
+
+type idempotencyRecord struct {
+	requestHash string
+	inProgress  bool
+	statusCode  int
+	contentType string
+	body        []byte
 }
 
 func NewMemoryRepository() *MemoryRepository {
@@ -37,6 +46,7 @@ func NewMemoryRepository() *MemoryRepository {
 		methods:          make(map[string]domain.PaymentMethod),
 		attempts:         make(map[string]domain.PaymentAttempt),
 		attemptsByIntent: make(map[string][]string),
+		idempotency:      make(map[string]idempotencyRecord),
 	}
 }
 
@@ -126,4 +136,59 @@ func (r *MemoryRepository) ListAttempts(paymentIntentID string) ([]domain.Paymen
 		result = append(result, r.attempts[id])
 	}
 	return result, nil
+}
+
+func (r *MemoryRepository) BeginIdempotency(scope, key, requestHash string) (IdempotencyResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	storageKey := scope + "\x00" + key
+	if existing, ok := r.idempotency[storageKey]; ok {
+		if existing.requestHash != requestHash {
+			return IdempotencyResult{Decision: IdempotencyKeyConflict}, nil
+		}
+		if existing.inProgress {
+			return IdempotencyResult{Decision: IdempotencyInProgress}, nil
+		}
+		return IdempotencyResult{
+			Decision:    IdempotencyReplay,
+			StatusCode:  existing.statusCode,
+			ContentType: existing.contentType,
+			Body:        append([]byte(nil), existing.body...),
+		}, nil
+	}
+
+	r.idempotency[storageKey] = idempotencyRecord{
+		requestHash: requestHash,
+		inProgress:  true,
+	}
+	return IdempotencyResult{Decision: IdempotencyReserved}, nil
+}
+
+func (r *MemoryRepository) CompleteIdempotency(scope, key string, statusCode int, contentType string, body []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	storageKey := scope + "\x00" + key
+	record, ok := r.idempotency[storageKey]
+	if !ok || !record.inProgress {
+		return ErrNotFound
+	}
+	record.inProgress = false
+	record.statusCode = statusCode
+	record.contentType = contentType
+	record.body = append([]byte(nil), body...)
+	r.idempotency[storageKey] = record
+	return nil
+}
+
+func (r *MemoryRepository) AbandonIdempotency(scope, key string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	storageKey := scope + "\x00" + key
+	if record, ok := r.idempotency[storageKey]; ok && record.inProgress {
+		delete(r.idempotency, storageKey)
+	}
+	return nil
 }

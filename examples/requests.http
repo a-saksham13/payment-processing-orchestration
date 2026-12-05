@@ -4,6 +4,7 @@ GET http://localhost:8080/healthz
 ### Create a simulated successful card PaymentMethod
 POST http://localhost:8080/v1/payment_methods
 Content-Type: application/json
+Idempotency-Key: demo-payment-method-1
 
 {
   "customer_id": "cus_demo",
@@ -14,6 +15,7 @@ Content-Type: application/json
 ### Create a PaymentIntent
 POST http://localhost:8080/v1/payment_intents
 Content-Type: application/json
+Idempotency-Key: order-123-payment-creation
 
 {
   "amount": 49900,
@@ -23,9 +25,10 @@ Content-Type: application/json
   "confirmation_method": "automatic"
 }
 
-### Confirm (replace IDs)
+### Confirm (replace IDs; reuse this key only when retrying this exact request)
 POST http://localhost:8080/v1/payment_intents/pi_REPLACE/confirm
 Content-Type: application/json
+Idempotency-Key: order-123-confirmation-1
 
 {
   "payment_method_id": "pm_REPLACE"

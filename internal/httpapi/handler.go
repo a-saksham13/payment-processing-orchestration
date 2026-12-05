@@ -11,6 +11,7 @@ import (
 
 	"github.com/example/payrail/internal/domain"
 	"github.com/example/payrail/internal/service"
+	"github.com/example/payrail/internal/store"
 )
 
 type PaymentApplication interface {
@@ -26,15 +27,16 @@ type PaymentApplication interface {
 }
 
 type Handler struct {
-	app    PaymentApplication
-	logger *slog.Logger
+	app         PaymentApplication
+	idempotency store.IdempotencyRepository
+	logger      *slog.Logger
 }
 
-func NewHandler(app PaymentApplication, logger *slog.Logger) http.Handler {
+func NewHandler(app PaymentApplication, idempotency store.IdempotencyRepository, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	h := &Handler{app: app, logger: logger}
+	h := &Handler{app: app, idempotency: idempotency, logger: logger}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.health)
 	mux.HandleFunc("POST /v1/payment_methods", h.createPaymentMethod)
@@ -46,7 +48,7 @@ func NewHandler(app PaymentApplication, logger *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/payment_intents/{id}/complete_action", h.completeAction)
 	mux.HandleFunc("POST /v1/payment_intents/{id}/capture", h.capture)
 	mux.HandleFunc("POST /v1/payment_intents/{id}/cancel", h.cancel)
-	return h.withMiddleware(mux)
+	return h.withMiddleware(idempotencyMiddleware{store: h.idempotency}.wrap(mux))
 }
 
 func (h *Handler) withMiddleware(next http.Handler) http.Handler {

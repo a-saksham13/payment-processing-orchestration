@@ -14,8 +14,9 @@ import (
 )
 
 func TestCreatePaymentMethodThenPaymentIntent(t *testing.T) {
-	svc := service.NewPaymentService(store.NewMemoryRepository(), processor.NewSimulatedProcessor())
-	handler := NewHandler(svc, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	repository := store.NewMemoryRepository()
+	svc := service.NewPaymentService(repository, processor.NewSimulatedProcessor())
+	handler := NewHandler(svc, repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 
 	methodBody := []byte(`{"customer_id":"cus_http","type":"card","test_scenario":"success"}`)
 	methodReq := httptest.NewRequest(http.MethodPost, "/v1/payment_methods", bytes.NewReader(methodBody))
@@ -41,8 +42,9 @@ func TestCreatePaymentMethodThenPaymentIntent(t *testing.T) {
 }
 
 func TestRejectsUnknownJSONFields(t *testing.T) {
-	svc := service.NewPaymentService(store.NewMemoryRepository(), processor.NewSimulatedProcessor())
-	handler := NewHandler(svc, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	repository := store.NewMemoryRepository()
+	svc := service.NewPaymentService(repository, processor.NewSimulatedProcessor())
+	handler := NewHandler(svc, repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	body := []byte(`{"amount":1000,"currency":"inr","customer_id":"cus_http","surprise":true}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/payment_intents", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")

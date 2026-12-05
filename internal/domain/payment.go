@@ -49,6 +49,7 @@ const (
 type AttemptStatus string
 
 const (
+	AttemptPending        AttemptStatus = "pending"
 	AttemptRequiresAction AttemptStatus = "requires_action"
 	AttemptAuthenticated  AttemptStatus = "authenticated"
 	AttemptAuthorized     AttemptStatus = "authorized"

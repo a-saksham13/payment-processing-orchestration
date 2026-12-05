@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: payrail
+      POSTGRES_USER: payrail
+      POSTGRES_PASSWORD: payrail_dev_password
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - payrail-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payrail -d payrail"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  payrail:
+    build:
+      context: .
+      args:
+        BUILD_TAGS: postgres
+    environment:
+      PORT: "8080"
+      LOG_LEVEL: info
+      DATABASE_URL: postgres://payrail:payrail_dev_password@postgres:5432/payrail?sslmode=disable
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  payrail-postgres-data:

@@ -1,0 +1,5 @@
+.git
+.env
+*.zip
+*.log
+/payrail

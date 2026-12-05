@@ -1,98 +1,117 @@
-# PayRail architecture: implementation 02
+# PayRail architecture: implementation 03
 
 ## Scope
 
-This milestone adds HTTP idempotency-key handling to the in-memory Payments API. It does not yet add database durability, processor-side deduplication, or distributed coordination.
+This milestone adds PostgreSQL persistence, database-backed idempotency, and a transactional outbox. The in-memory repository remains available for fast local development and unit tests.
+
+## Runtime modes
+
+- **In-memory:** `go run ./cmd/payrail`. No external database is needed. Process restart clears all state.
+- **PostgreSQL:** build with `-tags postgres` and set `DATABASE_URL`, or use `docker compose up --build`. The pgx `database/sql` driver is registered only in PostgreSQL builds. Migrations are embedded in the binary and applied at startup.
 
 ## Request path
 
 ```text
 HTTP request
-    -> common HTTP middleware (headers and content type)
-    -> idempotency middleware (optional key reservation / replay)
-    -> HTTP handler (parse and validate transport input)
-    -> PaymentService (orchestrate business operation)
-    -> Repository (load and save domain objects)
-    -> PaymentProcessor interface (simulate external authorization/capture)
+    -> common HTTP middleware
+    -> idempotency middleware
+       -> database-backed reservation / replay (PostgreSQL mode)
+    -> HTTP handler
+    -> PaymentService
+    -> Repository
+       -> payment_methods
+       -> payment_intents
+       -> payment_attempts
+       -> idempotency_records
+       -> outbox_events
+    -> Simulated PaymentProcessor
 ```
 
-The idempotency middleware sits outside the route handlers so the same behaviour applies to all POST endpoints without duplicating it in every handler.
+The service still serializes mutations with an in-process mutex. This protects one PayRail process, not multiple replicas. Database-level row locking or optimistic version checks are a future concurrency milestone.
 
-## Idempotency behaviour
+## PostgreSQL schema
 
-1. A client optionally sends `Idempotency-Key` on a POST request.
-2. PayRail scopes the key by HTTP method and request URI.
-3. It hashes the exact request-body bytes and tries to reserve the `(scope, key)` pair.
-4. A new key is marked in progress before the handler is called.
-5. When the handler returns, PayRail stores the HTTP status, content type and response body.
-6. A retry with the same key and fingerprint replays that first response and sets `Idempotency-Replayed: true`.
-7. A retry with the same key but a different fingerprint returns `409 idempotency_key_reused`.
-8. A concurrent retry while the first request is running returns `409 idempotency_key_in_use` and `Retry-After: 1`.
+`internal/store/migrations/001_initial_schema.sql` creates:
 
-The first completed response is cached even when it is an error response. A request without an idempotency key follows the normal path and is not protected against duplicate submission.
+- `payment_methods`: synthetic card methods used by the simulator.
+- `payment_intents`: payment lifecycle state and amount fields.
+- `payment_attempts`: one row per processor attempt, with a unique `(payment_intent_id, attempt_number)` constraint.
+- `idempotency_records`: request fingerprints, in-progress reservations, and cached HTTP responses, keyed by `(scope, idempotency_key)`.
+- `outbox_events`: event payloads and delivery metadata.
+- `schema_migrations`: migration versions already applied.
 
-## Why fingerprint the request?
+The migration runner embeds SQL files, orders them by filename, and uses a transaction-scoped PostgreSQL advisory lock so multiple app instances do not simultaneously apply the same migration.
 
-A key identifies one logical mutation. If a caller accidentally reuses the same key for a different amount or payment method, replaying an unrelated response would be dangerous. The request fingerprint prevents that. This version fingerprints exact bytes, so clients should resend the same serialized JSON when retrying.
+## Transactional outbox
 
-## Important distinction: API idempotency versus processor idempotency
+Payment lifecycle events are produced by the service and persisted with the state transition that caused them.
 
-This middleware prevents a client retry from executing the same HTTP mutation twice while the in-memory record exists. It does not solve the harder case where an external processor accepts an authorization or capture and PayRail crashes before recording the result.
+Two repository operations are important:
 
-A durable design will need:
+1. `CreatePaymentIntentWithEvent` inserts the new PaymentIntent and `payment_intent.created` event in one transaction.
+2. `SavePaymentState` updates the PaymentIntent, optionally inserts/updates its PaymentAttempt, and optionally inserts an outbox event in one transaction.
 
-- A database uniqueness constraint for `(scope, key)` and a persisted request fingerprint.
-- A persisted operation state and response.
-- A stable operation identifier propagated to the processor where supported.
-- Reconciliation for processor outcomes that remain unknown.
-- Transactions for local changes that must be committed together.
+If any database operation fails, the transaction rolls back. This avoids a local database state change committing without its corresponding event record.
 
-The in-memory implementation is a learning step, not a production guarantee. All records disappear on process restart, separate instances do not coordinate, and records do not currently expire.
+The event payload is a snapshot of the PaymentIntent at the time of the transition. Current event types include:
 
-## Main entities
+- `payment_intent.created`
+- `payment_intent.requires_action`
+- `payment_intent.payment_failed`
+- `payment_intent.processing`
+- `payment_intent.amount_capturable_updated`
+- `payment_intent.succeeded`
+- `payment_intent.canceled`
 
-- **PaymentMethod**: synthetic card instrument used by the simulator. `test_scenario` controls the deterministic processor response; it is a development-only field.
-- **PaymentIntent**: long-lived record for one intended collection of funds.
-- **PaymentAttempt**: one attempt to authorize the PaymentIntent. Retries create additional attempt records.
-- **Idempotency record**: stores the request fingerprint and first HTTP response for one scoped key.
+The outbox is not yet a webhook delivery system. It is a durable queue of events waiting for a future worker.
 
-## Current lifecycle behaviour
+## Outbox worker contract
 
-- New PaymentIntent: `requires_payment_method`.
-- Confirmation with a successful simulated method:
-  - Automatic capture: authorize, capture, then `succeeded`.
-  - Manual capture: authorize, then `requires_capture`.
-- Declined attempt: attempt becomes `declined`; PaymentIntent returns to `requires_payment_method` and can be retried.
-- Additional action: PaymentIntent becomes `requires_action`. `complete_action` simulates successful 3DS-style authentication.
-  - Automatic confirmation continues authorization immediately.
-  - Manual confirmation returns to `requires_confirmation`; the server confirms again.
-- Ambiguous processor result: attempt becomes `outcome_unknown`; PaymentIntent remains `processing`. It is not represented as a decline or success.
-- Manual capture: one capture operation completes the PaymentIntent. Partial capture is treated as final and releases the remainder in this simplified model.
+`OutboxRepository` exposes the worker-facing operations:
 
-## Concurrency and persistence limitations
+- `ClaimOutboxEvents`: lease available events to a worker. PostgreSQL uses `FOR UPDATE SKIP LOCKED`, so concurrent workers claim different rows.
+- `MarkOutboxEventDelivered`: acknowledge an event only if the caller still owns its lease.
+- `RetryOutboxEvent`: return a failed delivery to pending with a future `available_at` timestamp.
 
-The in-memory repository protects its maps with a mutex. The service serializes mutations with a single mutex to avoid state races in this first version. The idempotency reservation is also protected by the repository mutex, so concurrent requests in this process see the first reservation. This is intentionally conservative and limits throughput. Process restart loses all payment and idempotency state.
+A lease can expire and the event can be claimed again after a worker crash. This creates at-least-once delivery semantics; webhook consumers will still need deduplication by event ID.
 
-The next persistence milestone should move payment state and idempotency records into PostgreSQL transactions, introduce database-level uniqueness, and replace global serialization with row-level or optimistic concurrency control.
+## Idempotency in PostgreSQL
 
-## Known limitations
+The reservation is inserted with `ON CONFLICT DO NOTHING` against the composite primary key `(scope, idempotency_key)`. A concurrent duplicate then reads the existing row and receives one of three outcomes:
 
-- Simulated cards only; no real card data or network processing.
-- Idempotency is in-memory, process-local, and has no expiry policy.
-- Request fingerprints use exact request bytes rather than semantic JSON normalization.
-- No database durability or multi-instance coordination.
-- No processor-side idempotency key propagation.
-- No authorization expiry scheduler.
-- No processor reconciliation for ambiguous outcomes.
-- No webhooks or transactional outbox.
-- No double-entry ledger, refunds, disputes, settlement or payouts.
-- No multicapture or asynchronous payment methods.
+- Different request fingerprint: `409 idempotency_key_reused`.
+- Same fingerprint and still in progress: `409 idempotency_key_in_use`.
+- Same fingerprint and completed: replay the stored HTTP status, content type, and response body.
 
-## Engineering decisions to revisit
+The record is durable and shared across app instances. However, there is an important gap: the payment operation's transaction and the middleware's later response-cache update are not yet the same transaction. If the app crashes after the operation commits but before the response is cached, the record remains in progress. This preserves duplicate-execution safety but blocks retries until recovery. It is not equivalent to exactly-once processing.
 
-1. What must be atomic when confirming a PaymentIntent?
-2. How should a stable operation ID be used across a timeout and retry?
-3. How can the system distinguish a known decline from an unknown processor outcome?
-4. Which transitions should be enforced in the domain layer versus the service layer?
-5. How should authorization expiry be represented and processed?
-6. How should a durable idempotency record behave when a process crashes after the processor acts but before the HTTP response is stored?
+## Processor boundary
+
+The simulated processor remains external to database transactions. No database transaction is held open while an authorization or capture request is made. This is intentional: holding a database transaction across a network call would increase lock duration and still would not make the external operation atomic with PostgreSQL.
+
+A processor timeout can therefore leave the external outcome uncertain. Stable processor operation IDs, processor-side idempotency, and reconciliation are required to resolve that case.
+
+## Event payload and state consistency
+
+Each outbox payload is a serialized event envelope containing its event ID, type, creation time, and a snapshot of the PaymentIntent under `data.object`.
+
+The event is created only after the service has calculated the new state, then inserted in the same repository transaction as that state. The outbox is append-oriented: delivery metadata changes, but the event payload itself is not rewritten.
+
+## Current limitations
+
+- Only simulated card PaymentMethods and processor outcomes are supported.
+- PostgreSQL build support requires `-tags postgres` because the pgx driver is an optional build-tagged dependency.
+- PostgreSQL integration tests have not been run in this development environment because no PostgreSQL server or Docker runtime is available.
+- Payment mutation serialization is process-local; multiple PayRail replicas can still race on the same PaymentIntent.
+- Idempotency response caching is a separate transaction from the payment operation; a process crash in between leaves an in-progress reservation.
+- Outbox events can be claimed and retried, but a delivery worker and webhook endpoint management do not exist yet.
+- Processor-side idempotency and reconciliation are not implemented.
+- Refunds, ledger, disputes, settlement, payouts, and multicapture are not implemented.
+
+## Next engineering questions
+
+1. How should the system recover a durable idempotency reservation after a process crash without risking a duplicate payment operation?
+2. Which PaymentIntent transitions must create webhook events, and what should each payload snapshot contain?
+3. Why must a webhook consumer deduplicate even though the outbox row is claimed under a lease?
+4. How should two PayRail replicas coordinate updates to one PaymentIntent?
+5. How will processor idempotency and reconciliation resolve an authorization/capture whose response was lost?

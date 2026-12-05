@@ -1,8 +1,10 @@
 FROM golang:1.23-alpine AS build
 WORKDIR /src
 COPY go.mod ./
+RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/payrail ./cmd/payrail
+ARG BUILD_TAGS=postgres
+RUN CGO_ENABLED=0 go build -tags="${BUILD_TAGS}" -trimpath -ldflags="-s -w" -o /out/payrail ./cmd/payrail
 
 FROM alpine:3.20
 RUN addgroup -S payrail && adduser -S -G payrail payrail

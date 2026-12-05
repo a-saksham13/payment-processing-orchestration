@@ -24,13 +24,34 @@ func main() {
 		port = "8080"
 	}
 
-	repository := store.NewMemoryRepository()
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer startupCancel()
+
+	var repository store.Repository
+	var idempotency store.IdempotencyRepository
+	storageMode := "in-memory"
+	if databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); databaseURL != "" {
+		postgresRepository, err := store.OpenPostgresRepository(startupCtx, databaseURL)
+		if err != nil {
+			logger.Error("could not initialize PostgreSQL storage", "error", err)
+			os.Exit(1)
+		}
+		defer postgresRepository.Close()
+		repository = postgresRepository
+		idempotency = postgresRepository
+		storageMode = "postgresql"
+	} else {
+		memoryRepository := store.NewMemoryRepository()
+		repository = memoryRepository
+		idempotency = memoryRepository
+	}
+
 	paymentProcessor := processor.NewSimulatedProcessor()
 	paymentService := service.NewPaymentService(repository, paymentProcessor)
 
 	server := &http.Server{
 		Addr:              ":" + port,
-		Handler:           httpapi.NewHandler(paymentService, repository, logger),
+		Handler:           httpapi.NewHandler(paymentService, idempotency, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -49,7 +70,7 @@ func main() {
 		}
 	}()
 
-	logger.Info("PayRail API starting", "port", port, "storage", "in-memory", "processor", "simulated")
+	logger.Info("PayRail API starting", "port", port, "storage", storageMode, "processor", "simulated")
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server stopped unexpectedly", "error", err)
 		os.Exit(1)

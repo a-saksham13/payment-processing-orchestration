@@ -2,7 +2,9 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/example/payrail/internal/domain"
 )
@@ -12,13 +14,16 @@ var ErrConflict = errors.New("resource already exists")
 
 type Repository interface {
 	CreatePaymentIntent(domain.PaymentIntent) error
+	CreatePaymentIntentWithEvent(domain.PaymentIntent, domain.OutboxEvent) error
 	GetPaymentIntent(id string) (domain.PaymentIntent, error)
 	SavePaymentIntent(domain.PaymentIntent) error
+	SavePaymentState(domain.PaymentIntent, *domain.PaymentAttempt, *domain.OutboxEvent) error
 	CreatePaymentMethod(domain.PaymentMethod) error
 	GetPaymentMethod(id string) (domain.PaymentMethod, error)
 	AddAttempt(domain.PaymentAttempt) error
 	SaveAttempt(domain.PaymentAttempt) error
 	ListAttempts(paymentIntentID string) ([]domain.PaymentAttempt, error)
+	ListOutboxEvents(limit int) ([]domain.OutboxEvent, error)
 }
 
 // MemoryRepository is intentionally process-local. It is useful for learning
@@ -30,6 +35,8 @@ type MemoryRepository struct {
 	attempts         map[string]domain.PaymentAttempt
 	attemptsByIntent map[string][]string
 	idempotency      map[string]idempotencyRecord
+	outboxEvents     map[string]domain.OutboxEvent
+	outboxOrder      []string
 }
 
 type idempotencyRecord struct {
@@ -47,6 +54,7 @@ func NewMemoryRepository() *MemoryRepository {
 		attempts:         make(map[string]domain.PaymentAttempt),
 		attemptsByIntent: make(map[string][]string),
 		idempotency:      make(map[string]idempotencyRecord),
+		outboxEvents:     make(map[string]domain.OutboxEvent),
 	}
 }
 
@@ -58,6 +66,82 @@ func (r *MemoryRepository) CreatePaymentIntent(p domain.PaymentIntent) error {
 	}
 	r.intents[p.ID] = p.Clone()
 	return nil
+}
+
+func (r *MemoryRepository) CreatePaymentIntentWithEvent(p domain.PaymentIntent, event domain.OutboxEvent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.intents[p.ID]; exists {
+		return ErrConflict
+	}
+	if err := validateOutboxEvent(event, p.ID); err != nil {
+		return err
+	}
+	if _, exists := r.outboxEvents[event.ID]; exists {
+		return ErrConflict
+	}
+	r.intents[p.ID] = p.Clone()
+	r.addOutboxEventLocked(event)
+	return nil
+}
+
+// SavePaymentState atomically updates the PaymentIntent, its optional attempt,
+// and its optional outbox event under one repository lock.
+func (r *MemoryRepository) SavePaymentState(p domain.PaymentIntent, attempt *domain.PaymentAttempt, event *domain.OutboxEvent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.intents[p.ID]; !exists {
+		return ErrNotFound
+	}
+	if attempt != nil {
+		if attempt.PaymentIntentID != p.ID || attempt.ID == "" || attempt.AttemptNumber <= 0 {
+			return ErrConflict
+		}
+		if _, exists := r.methods[attempt.PaymentMethodID]; !exists {
+			return ErrNotFound
+		}
+		if existing, exists := r.attempts[attempt.ID]; exists && (existing.PaymentIntentID != p.ID || existing.PaymentMethodID != attempt.PaymentMethodID || existing.AttemptNumber != attempt.AttemptNumber) {
+			return ErrConflict
+		}
+		for _, existingID := range r.attemptsByIntent[p.ID] {
+			existing := r.attempts[existingID]
+			if existing.ID != attempt.ID && existing.AttemptNumber == attempt.AttemptNumber {
+				return ErrConflict
+			}
+		}
+	}
+	if event != nil {
+		if err := validateOutboxEvent(*event, p.ID); err != nil {
+			return err
+		}
+		if _, exists := r.outboxEvents[event.ID]; exists {
+			return ErrConflict
+		}
+	}
+	if attempt != nil {
+		if _, exists := r.attempts[attempt.ID]; !exists {
+			r.attemptsByIntent[p.ID] = append(r.attemptsByIntent[p.ID], attempt.ID)
+		}
+		r.attempts[attempt.ID] = *attempt
+	}
+	r.intents[p.ID] = p.Clone()
+	if event != nil {
+		r.addOutboxEventLocked(*event)
+	}
+	return nil
+}
+
+func (r *MemoryRepository) addOutboxEventLocked(event domain.OutboxEvent) {
+	if event.Status == "" {
+		event.Status = domain.OutboxPending
+	}
+	if event.AvailableAt.IsZero() {
+		event.AvailableAt = event.CreatedAt
+	}
+	if _, exists := r.outboxEvents[event.ID]; !exists {
+		r.outboxOrder = append(r.outboxOrder, event.ID)
+	}
+	r.outboxEvents[event.ID] = event.Clone()
 }
 
 func (r *MemoryRepository) GetPaymentIntent(id string) (domain.PaymentIntent, error) {
@@ -83,6 +167,9 @@ func (r *MemoryRepository) SavePaymentIntent(p domain.PaymentIntent) error {
 func (r *MemoryRepository) CreatePaymentMethod(p domain.PaymentMethod) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if p.ID == "" || strings.TrimSpace(p.CustomerID) == "" {
+		return ErrConflict
+	}
 	if _, exists := r.methods[p.ID]; exists {
 		return ErrConflict
 	}
@@ -104,6 +191,9 @@ func (r *MemoryRepository) AddAttempt(a domain.PaymentAttempt) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.intents[a.PaymentIntentID]; !exists {
+		return ErrNotFound
+	}
+	if _, exists := r.methods[a.PaymentMethodID]; !exists {
 		return ErrNotFound
 	}
 	if _, exists := r.attempts[a.ID]; exists {
@@ -136,6 +226,89 @@ func (r *MemoryRepository) ListAttempts(paymentIntentID string) ([]domain.Paymen
 		result = append(result, r.attempts[id])
 	}
 	return result, nil
+}
+
+func (r *MemoryRepository) ListOutboxEvents(limit int) ([]domain.OutboxEvent, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > len(r.outboxOrder) {
+		limit = len(r.outboxOrder)
+	}
+	result := make([]domain.OutboxEvent, 0, limit)
+	for _, id := range r.outboxOrder[:limit] {
+		result = append(result, r.outboxEvents[id].Clone())
+	}
+	return result, nil
+}
+
+// ClaimOutboxEvents leases pending events to one worker. Expired leases can be
+// claimed again, which makes delivery recoverable after a worker crash.
+func (r *MemoryRepository) ClaimOutboxEvents(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.OutboxEvent, error) {
+	if workerID == "" || limit <= 0 || lease <= 0 {
+		return nil, ErrConflict
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	claimed := make([]domain.OutboxEvent, 0, limit)
+	for _, id := range r.outboxOrder {
+		if len(claimed) >= limit {
+			break
+		}
+		event := r.outboxEvents[id]
+		eligible := (event.Status == domain.OutboxPending && !event.AvailableAt.After(now)) ||
+			(event.Status == domain.OutboxProcessing && !event.LockedUntil.After(now))
+		if !eligible {
+			continue
+		}
+		event.Status = domain.OutboxProcessing
+		event.Attempts++
+		event.LockedBy = workerID
+		event.LockedUntil = now.Add(lease)
+		r.outboxEvents[id] = event
+		claimed = append(claimed, event.Clone())
+	}
+	return claimed, nil
+}
+
+func (r *MemoryRepository) MarkOutboxEventDelivered(eventID, workerID string, publishedAt time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	event, ok := r.outboxEvents[eventID]
+	if !ok {
+		return ErrNotFound
+	}
+	if event.Status != domain.OutboxProcessing || event.LockedBy != workerID || !event.LockedUntil.After(publishedAt) {
+		return ErrConflict
+	}
+	event.Status = domain.OutboxDelivered
+	event.LockedBy = ""
+	event.LockedUntil = time.Time{}
+	event.PublishedAt = &publishedAt
+	event.LastError = ""
+	r.outboxEvents[eventID] = event
+	return nil
+}
+
+func (r *MemoryRepository) RetryOutboxEvent(eventID, workerID, lastError string, availableAt, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	event, ok := r.outboxEvents[eventID]
+	if !ok {
+		return ErrNotFound
+	}
+	if event.Status != domain.OutboxProcessing || event.LockedBy != workerID || !event.LockedUntil.After(now) {
+		return ErrConflict
+	}
+	event.Status = domain.OutboxPending
+	event.LockedBy = ""
+	event.LockedUntil = time.Time{}
+	event.AvailableAt = availableAt
+	event.LastError = lastError
+	r.outboxEvents[eventID] = event
+	return nil
 }
 
 func (r *MemoryRepository) BeginIdempotency(scope, key, requestHash string) (IdempotencyResult, error) {

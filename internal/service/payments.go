@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -91,7 +92,8 @@ func (s *PaymentService) CreatePaymentIntent(amount int64, currency, customerID 
 	if err := intent.ValidateNew(); err != nil {
 		return domain.PaymentIntent{}, BadRequest(err.Error())
 	}
-	if err := s.repo.CreatePaymentIntent(intent); err != nil {
+	event := s.newPaymentEvent("payment_intent.created", intent)
+	if err := s.repo.CreatePaymentIntentWithEvent(intent, event); err != nil {
 		return domain.PaymentIntent{}, Internal("could not create payment intent")
 	}
 	return intent, nil
@@ -141,7 +143,8 @@ func (s *PaymentService) Confirm(ctx context.Context, intentID, paymentMethodID 
 	if attempt.ID != "" && attempt.PaymentMethodID != method.ID {
 		return domain.PaymentIntent{}, Conflict("resumed confirmation must use the payment method from the active attempt")
 	}
-	if attempt.ID == "" {
+	newAttempt := attempt.ID == ""
+	if newAttempt {
 		if intent.Status != domain.StatusRequiresPaymentMethod {
 			return domain.PaymentIntent{}, Conflict("no resumable payment attempt exists")
 		}
@@ -154,11 +157,9 @@ func (s *PaymentService) Confirm(ctx context.Context, intentID, paymentMethodID 
 			PaymentIntentID: intent.ID,
 			PaymentMethodID: method.ID,
 			AttemptNumber:   len(attempts) + 1,
+			Status:          domain.AttemptPending,
 			CreatedAt:       s.now().UTC(),
 			UpdatedAt:       s.now().UTC(),
-		}
-		if err := s.repo.AddAttempt(attempt); err != nil {
-			return domain.PaymentIntent{}, Internal("could not create payment attempt")
 		}
 		intent.ActiveAttemptID = attempt.ID
 	}
@@ -166,15 +167,19 @@ func (s *PaymentService) Confirm(ctx context.Context, intentID, paymentMethodID 
 	intent.PaymentMethodID = method.ID
 	intent.LastPaymentError = nil
 	intent.NextAction = nil
+	if newAttempt {
+		// Persist the attempt before calling the external processor. If the
+		// process crashes during the call, we retain a stable local attempt ID.
+		if err := s.repo.SavePaymentState(intent, &attempt, nil); err != nil {
+			return domain.PaymentIntent{}, Internal("could not persist payment attempt")
+		}
+	}
 	if method.TestScenario == domain.ScenarioRequiresAction && !intent.AuthenticationDone {
 		intent.Status = domain.StatusRequiresAction
 		intent.NextAction = &domain.NextAction{Type: "simulated_3ds", Description: "Complete the simulated card authentication to continue."}
 		attempt.Status = domain.AttemptRequiresAction
 		attempt.UpdatedAt = s.now().UTC()
-		if err := s.repo.SaveAttempt(attempt); err != nil {
-			return domain.PaymentIntent{}, Internal("could not save payment attempt")
-		}
-		return s.saveIntent(intent)
+		return s.savePaymentState(intent, &attempt, "payment_intent.requires_action")
 	}
 
 	return s.authorize(ctx, intent, attempt, method)
@@ -200,13 +205,13 @@ func (s *PaymentService) CompleteAction(ctx context.Context, intentID string) (d
 	intent.NextAction = nil
 	attempt.Status = domain.AttemptAuthenticated
 	attempt.UpdatedAt = s.now().UTC()
-	if err := s.repo.SaveAttempt(attempt); err != nil {
-		return domain.PaymentIntent{}, Internal("could not update payment attempt")
-	}
-
 	if intent.ConfirmationMethod == domain.ConfirmationManual {
 		intent.Status = domain.StatusRequiresConfirmation
-		return s.saveIntent(intent)
+		return s.savePaymentState(intent, &attempt, "")
+	}
+	// Record the completed customer action before making another external call.
+	if err := s.repo.SavePaymentState(intent, &attempt, nil); err != nil {
+		return domain.PaymentIntent{}, Internal("could not persist completed authentication")
 	}
 	return s.authorize(ctx, intent, attempt, method)
 }
@@ -277,10 +282,24 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 		return domain.PaymentIntent{}, Internal("processor returned an unsupported authorization outcome")
 	}
 
-	if err := s.repo.SaveAttempt(attempt); err != nil {
-		return domain.PaymentIntent{}, Internal("could not save payment attempt")
+	eventType := ""
+	switch result.Outcome {
+	case processor.OutcomeRequiresAction:
+		eventType = "payment_intent.requires_action"
+	case processor.OutcomeDeclined:
+		eventType = "payment_intent.payment_failed"
+	case processor.OutcomeUnknown:
+		eventType = "payment_intent.processing"
+	case processor.OutcomeAuthorized:
+		if intent.Status == domain.StatusRequiresCapture {
+			eventType = "payment_intent.amount_capturable_updated"
+		} else if intent.Status == domain.StatusSucceeded {
+			eventType = "payment_intent.succeeded"
+		} else {
+			eventType = "payment_intent.processing"
+		}
 	}
-	return s.saveIntent(intent)
+	return s.savePaymentState(intent, &attempt, eventType)
 }
 
 func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToCapture int64) (domain.PaymentIntent, error) {
@@ -325,10 +344,7 @@ func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToC
 	attempt.Status = domain.AttemptCaptured
 	attempt.ProcessorReference = result.ProcessorReference
 	attempt.UpdatedAt = s.now().UTC()
-	if err := s.repo.SaveAttempt(attempt); err != nil {
-		return domain.PaymentIntent{}, Internal("could not update payment attempt")
-	}
-	return s.saveIntent(intent)
+	return s.savePaymentState(intent, &attempt, "payment_intent.succeeded")
 }
 
 func (s *PaymentService) Cancel(intentID string) (domain.PaymentIntent, error) {
@@ -348,7 +364,7 @@ func (s *PaymentService) Cancel(intentID string) (domain.PaymentIntent, error) {
 	intent.NextAction = nil
 	intent.CanceledAt = &now
 	intent.UpdatedAt = now
-	return s.saveIntent(intent)
+	return s.savePaymentState(intent, nil, "payment_intent.canceled")
 }
 
 func (s *PaymentService) ListAttempts(intentID string) ([]domain.PaymentAttempt, error) {
@@ -379,12 +395,42 @@ func (s *PaymentService) loadActiveAttempt(intent domain.PaymentIntent) (domain.
 	return domain.PaymentAttempt{}, domain.PaymentMethod{}, Conflict("active payment attempt was not found")
 }
 
-func (s *PaymentService) saveIntent(intent domain.PaymentIntent) (domain.PaymentIntent, error) {
+func (s *PaymentService) savePaymentState(intent domain.PaymentIntent, attempt *domain.PaymentAttempt, eventType string) (domain.PaymentIntent, error) {
 	intent.UpdatedAt = s.now().UTC()
-	if err := s.repo.SavePaymentIntent(intent); err != nil {
-		return domain.PaymentIntent{}, Internal("could not save payment intent")
+	var event *domain.OutboxEvent
+	if eventType != "" {
+		created := s.newPaymentEvent(eventType, intent)
+		event = &created
+	}
+	if err := s.repo.SavePaymentState(intent, attempt, event); err != nil {
+		return domain.PaymentIntent{}, Internal("could not save payment state and event")
 	}
 	return intent.Clone(), nil
+}
+
+func (s *PaymentService) newPaymentEvent(eventType string, intent domain.PaymentIntent) domain.OutboxEvent {
+	createdAt := s.now().UTC()
+	eventID := newID("evt")
+	paymentIntentJSON, _ := json.Marshal(intent)
+	payload, _ := json.Marshal(struct {
+		ID      string `json:"id"`
+		Object  string `json:"object"`
+		Type    string `json:"type"`
+		Created int64  `json:"created"`
+		Data    struct {
+			Object json.RawMessage `json:"object"`
+		} `json:"data"`
+	}{
+		ID: eventID, Object: "event", Type: eventType, Created: createdAt.Unix(),
+		Data: struct {
+			Object json.RawMessage `json:"object"`
+		}{Object: paymentIntentJSON},
+	})
+	return domain.OutboxEvent{
+		ID: eventID, Type: eventType, AggregateID: intent.ID,
+		Payload: payload, Status: domain.OutboxPending,
+		AvailableAt: createdAt, CreatedAt: createdAt,
+	}
 }
 
 func newID(prefix string) string {

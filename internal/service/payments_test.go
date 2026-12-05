@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/example/payrail/internal/domain"
@@ -202,5 +203,97 @@ func TestManualConfirmationCannotSwitchPaymentMethodMidAttempt(t *testing.T) {
 	}
 	if _, err := svc.Confirm(context.Background(), intent.ID, secondMethod.ID); err == nil {
 		t.Fatal("Confirm() expected a conflict when switching payment methods during an active attempt")
+	}
+}
+
+func TestPaymentLifecycleWritesOutboxEvents(t *testing.T) {
+	repository := store.NewMemoryRepository()
+	svc := NewPaymentService(repository, processor.NewSimulatedProcessor())
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureManual, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+
+	if _, err := svc.Confirm(context.Background(), intent.ID, method.ID); err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if _, err := svc.Capture(context.Background(), intent.ID, 42000); err != nil {
+		t.Fatalf("Capture() error = %v", err)
+	}
+
+	events, err := repository.ListOutboxEvents(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"payment_intent.created",
+		"payment_intent.amount_capturable_updated",
+		"payment_intent.succeeded",
+	}
+	if len(events) != len(want) {
+		t.Fatalf("got %d events, want %d: %#v", len(events), len(want), events)
+	}
+	for i, event := range events {
+		if event.Type != want[i] {
+			t.Errorf("event %d type = %q, want %q", i, event.Type, want[i])
+		}
+		if event.AggregateID != intent.ID {
+			t.Errorf("event %d aggregate = %q, want %q", i, event.AggregateID, intent.ID)
+		}
+	}
+	var envelope struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		Data struct {
+			Object struct {
+				Status         domain.PaymentIntentStatus `json:"status"`
+				AmountReceived int64                      `json:"amount_received"`
+			} `json:"object"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(events[2].Payload, &envelope); err != nil {
+		t.Fatalf("could not decode succeeded event: %v", err)
+	}
+	if envelope.ID != events[2].ID || envelope.Type != "payment_intent.succeeded" ||
+		envelope.Data.Object.Status != domain.StatusSucceeded || envelope.Data.Object.AmountReceived != 42000 {
+		t.Fatalf("succeeded event did not contain the final PaymentIntent snapshot: %#v", envelope)
+	}
+}
+
+func TestDeclinedPaymentEmitsFailureEvent(t *testing.T) {
+	repository := store.NewMemoryRepository()
+	svc := NewPaymentService(repository, processor.NewSimulatedProcessor())
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioDecline)
+	if _, err := svc.Confirm(context.Background(), intent.ID, method.ID); err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	events, err := repository.ListOutboxEvents(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[1].Type != "payment_intent.payment_failed" {
+		t.Fatalf("unexpected failure events: %#v", events)
+	}
+}
+
+func TestAuthenticationAndCancellationEmitEvents(t *testing.T) {
+	repository := store.NewMemoryRepository()
+	svc := NewPaymentService(repository, processor.NewSimulatedProcessor())
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioRequiresAction)
+	if _, err := svc.Confirm(context.Background(), intent.ID, method.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Cancel(intent.ID); err != nil {
+		t.Fatal(err)
+	}
+	events, err := repository.ListOutboxEvents(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"payment_intent.created", "payment_intent.requires_action", "payment_intent.canceled"}
+	if len(events) != len(want) {
+		t.Fatalf("got %d events, want %d", len(events), len(want))
+	}
+	for i := range want {
+		if events[i].Type != want[i] {
+			t.Errorf("event %d = %q, want %q", i, events[i].Type, want[i])
+		}
 	}
 }

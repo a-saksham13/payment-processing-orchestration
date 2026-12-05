@@ -1,0 +1,38 @@
+### Health
+GET http://localhost:8080/healthz
+
+### Create a simulated successful card PaymentMethod
+POST http://localhost:8080/v1/payment_methods
+Content-Type: application/json
+
+{
+  "customer_id": "cus_demo",
+  "type": "card",
+  "test_scenario": "success"
+}
+
+### Create a PaymentIntent
+POST http://localhost:8080/v1/payment_intents
+Content-Type: application/json
+
+{
+  "amount": 49900,
+  "currency": "INR",
+  "customer_id": "cus_demo",
+  "capture_method": "automatic",
+  "confirmation_method": "automatic"
+}
+
+### Confirm (replace IDs)
+POST http://localhost:8080/v1/payment_intents/pi_REPLACE/confirm
+Content-Type: application/json
+
+{
+  "payment_method_id": "pm_REPLACE"
+}
+
+### Get PaymentIntent
+GET http://localhost:8080/v1/payment_intents/pi_REPLACE
+
+### List attempts
+GET http://localhost:8080/v1/payment_intents/pi_REPLACE/attempts

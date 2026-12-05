@@ -1,0 +1,206 @@
+package service
+
+import (
+	"context"
+	"testing"
+
+	"github.com/example/payrail/internal/domain"
+	"github.com/example/payrail/internal/processor"
+	"github.com/example/payrail/internal/store"
+)
+
+func newTestService() *PaymentService {
+	return NewPaymentService(store.NewMemoryRepository(), processor.NewSimulatedProcessor())
+}
+
+func createIntentAndMethod(t *testing.T, svc *PaymentService, capture domain.CaptureMethod, confirmation domain.ConfirmationMethod, scenario domain.TestScenario) (domain.PaymentIntent, domain.PaymentMethod) {
+	t.Helper()
+	method, err := svc.CreatePaymentMethod("cus_test", domain.PaymentMethodCard, scenario)
+	if err != nil {
+		t.Fatalf("CreatePaymentMethod() error = %v", err)
+	}
+	intent, err := svc.CreatePaymentIntent(49900, "inr", "cus_test", capture, confirmation)
+	if err != nil {
+		t.Fatalf("CreatePaymentIntent() error = %v", err)
+	}
+	return intent, method
+}
+
+func TestAutomaticCaptureSucceeds(t *testing.T) {
+	svc := newTestService()
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+
+	got, err := svc.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if got.Status != domain.StatusSucceeded {
+		t.Fatalf("status = %q, want %q", got.Status, domain.StatusSucceeded)
+	}
+	if got.AmountReceived != 49900 || got.AmountCapturable != 0 {
+		t.Fatalf("unexpected amounts: received=%d capturable=%d", got.AmountReceived, got.AmountCapturable)
+	}
+	attempts, err := svc.ListAttempts(intent.ID)
+	if err != nil || len(attempts) != 1 || attempts[0].Status != domain.AttemptCaptured {
+		t.Fatalf("unexpected attempts: %#v, error: %v", attempts, err)
+	}
+}
+
+func TestManualCaptureSupportsSinglePartialCapture(t *testing.T) {
+	svc := newTestService()
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureManual, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+
+	authorized, err := svc.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if authorized.Status != domain.StatusRequiresCapture || authorized.AmountCapturable != 49900 {
+		t.Fatalf("unexpected authorization state: %#v", authorized)
+	}
+
+	captured, err := svc.Capture(context.Background(), intent.ID, 42000)
+	if err != nil {
+		t.Fatalf("Capture() error = %v", err)
+	}
+	if captured.Status != domain.StatusSucceeded || captured.AmountReceived != 42000 || captured.AmountCapturable != 0 {
+		t.Fatalf("unexpected capture state: %#v", captured)
+	}
+}
+
+func TestDeclinedAttemptCanRetryWithAnotherPaymentMethod(t *testing.T) {
+	svc := newTestService()
+	intent, declinedMethod := createIntentAndMethod(t, svc, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioDecline)
+
+	declined, err := svc.Confirm(context.Background(), intent.ID, declinedMethod.ID)
+	if err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if declined.Status != domain.StatusRequiresPaymentMethod || declined.LastPaymentError == nil {
+		t.Fatalf("expected retryable decline, got %#v", declined)
+	}
+
+	successMethod, err := svc.CreatePaymentMethod("cus_test", domain.PaymentMethodCard, domain.ScenarioSuccess)
+	if err != nil {
+		t.Fatalf("CreatePaymentMethod() error = %v", err)
+	}
+	succeeded, err := svc.Confirm(context.Background(), intent.ID, successMethod.ID)
+	if err != nil {
+		t.Fatalf("retry Confirm() error = %v", err)
+	}
+	if succeeded.Status != domain.StatusSucceeded {
+		t.Fatalf("status = %q, want succeeded", succeeded.Status)
+	}
+	attempts, err := svc.ListAttempts(intent.ID)
+	if err != nil || len(attempts) != 2 {
+		t.Fatalf("expected two attempts, got %d, error %v", len(attempts), err)
+	}
+}
+
+func TestAutomaticConfirmationCompletesSimulatedAuthentication(t *testing.T) {
+	svc := newTestService()
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioRequiresAction)
+
+	needsAction, err := svc.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if needsAction.Status != domain.StatusRequiresAction || needsAction.NextAction == nil {
+		t.Fatalf("expected requires_action, got %#v", needsAction)
+	}
+
+	completed, err := svc.CompleteAction(context.Background(), intent.ID)
+	if err != nil {
+		t.Fatalf("CompleteAction() error = %v", err)
+	}
+	if completed.Status != domain.StatusSucceeded {
+		t.Fatalf("status = %q, want succeeded", completed.Status)
+	}
+	attempts, err := svc.ListAttempts(intent.ID)
+	if err != nil || len(attempts) != 1 || attempts[0].AttemptNumber != 1 {
+		t.Fatalf("authentication should continue the same attempt: %#v, err=%v", attempts, err)
+	}
+}
+
+func TestManualConfirmationRequiresServerConfirmationAfterAuthentication(t *testing.T) {
+	svc := newTestService()
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureManual, domain.ConfirmationManual, domain.ScenarioRequiresAction)
+
+	needsAction, err := svc.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil || needsAction.Status != domain.StatusRequiresAction {
+		t.Fatalf("initial Confirm() = %#v, error = %v", needsAction, err)
+	}
+	ready, err := svc.CompleteAction(context.Background(), intent.ID)
+	if err != nil || ready.Status != domain.StatusRequiresConfirmation {
+		t.Fatalf("CompleteAction() = %#v, error = %v", ready, err)
+	}
+	authorized, err := svc.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil || authorized.Status != domain.StatusRequiresCapture {
+		t.Fatalf("re-confirmation = %#v, error = %v", authorized, err)
+	}
+	attempts, err := svc.ListAttempts(intent.ID)
+	if err != nil || len(attempts) != 1 {
+		t.Fatalf("expected one attempt through authentication and re-confirmation, got %#v", attempts)
+	}
+}
+
+func TestAmbiguousProcessorOutcomeIsNotTreatedAsDecline(t *testing.T) {
+	svc := newTestService()
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioAmbiguous)
+
+	got, err := svc.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if got.Status != domain.StatusProcessing {
+		t.Fatalf("status = %q, want processing", got.Status)
+	}
+	if got.LastPaymentError != nil {
+		t.Fatalf("ambiguous result must not be represented as a decline: %#v", got.LastPaymentError)
+	}
+	attempts, err := svc.ListAttempts(intent.ID)
+	if err != nil || len(attempts) != 1 || attempts[0].Status != domain.AttemptOutcomeUnknown {
+		t.Fatalf("unexpected attempts: %#v, error: %v", attempts, err)
+	}
+}
+
+func TestCaptureRejectsAmountAboveAuthorizedAmount(t *testing.T) {
+	svc := newTestService()
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureManual, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+	if _, err := svc.Confirm(context.Background(), intent.ID, method.ID); err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if _, err := svc.Capture(context.Background(), intent.ID, 49901); err == nil {
+		t.Fatal("Capture() expected an error for amount above amount_capturable")
+	}
+}
+
+func TestCannotCancelSucceededPayment(t *testing.T) {
+	svc := newTestService()
+	intent, method := createIntentAndMethod(t, svc, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+	if _, err := svc.Confirm(context.Background(), intent.ID, method.ID); err != nil {
+		t.Fatalf("Confirm() error = %v", err)
+	}
+	if _, err := svc.Cancel(intent.ID); err == nil {
+		t.Fatal("Cancel() expected a conflict for succeeded payment")
+	}
+}
+
+func TestManualConfirmationCannotSwitchPaymentMethodMidAttempt(t *testing.T) {
+	svc := newTestService()
+	intent, firstMethod := createIntentAndMethod(t, svc, domain.CaptureManual, domain.ConfirmationManual, domain.ScenarioRequiresAction)
+
+	if _, err := svc.Confirm(context.Background(), intent.ID, firstMethod.ID); err != nil {
+		t.Fatalf("initial Confirm() error = %v", err)
+	}
+	if _, err := svc.CompleteAction(context.Background(), intent.ID); err != nil {
+		t.Fatalf("CompleteAction() error = %v", err)
+	}
+
+	secondMethod, err := svc.CreatePaymentMethod("cus_test", domain.PaymentMethodCard, domain.ScenarioSuccess)
+	if err != nil {
+		t.Fatalf("CreatePaymentMethod() error = %v", err)
+	}
+	if _, err := svc.Confirm(context.Background(), intent.ID, secondMethod.ID); err == nil {
+		t.Fatal("Confirm() expected a conflict when switching payment methods during an active attempt")
+	}
+}

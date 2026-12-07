@@ -13,6 +13,8 @@ var ErrNotFound = errors.New("resource not found")
 var ErrConflict = errors.New("resource already exists")
 
 type Repository interface {
+	OutboxRepository
+	WebhookRepository
 	CreatePaymentIntent(domain.PaymentIntent) error
 	CreatePaymentIntentWithEvent(domain.PaymentIntent, domain.OutboxEvent) error
 	GetPaymentIntent(id string) (domain.PaymentIntent, error)
@@ -29,14 +31,18 @@ type Repository interface {
 // MemoryRepository is intentionally process-local. It is useful for learning
 // domain behaviour, but it is not durable and is not suitable for real money.
 type MemoryRepository struct {
-	mu               sync.RWMutex
-	intents          map[string]domain.PaymentIntent
-	methods          map[string]domain.PaymentMethod
-	attempts         map[string]domain.PaymentAttempt
-	attemptsByIntent map[string][]string
-	idempotency      map[string]idempotencyRecord
-	outboxEvents     map[string]domain.OutboxEvent
-	outboxOrder      []string
+	mu                   sync.RWMutex
+	intents              map[string]domain.PaymentIntent
+	methods              map[string]domain.PaymentMethod
+	attempts             map[string]domain.PaymentAttempt
+	attemptsByIntent     map[string][]string
+	idempotency          map[string]idempotencyRecord
+	outboxEvents         map[string]domain.OutboxEvent
+	outboxOrder          []string
+	webhookEndpoints     map[string]domain.WebhookEndpoint
+	webhookDeliveries    map[string]domain.WebhookDelivery
+	webhookDeliveryOrder []string
+	webhookAttempts      map[string][]domain.WebhookDeliveryAttempt
 }
 
 type idempotencyRecord struct {
@@ -49,12 +55,15 @@ type idempotencyRecord struct {
 
 func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{
-		intents:          make(map[string]domain.PaymentIntent),
-		methods:          make(map[string]domain.PaymentMethod),
-		attempts:         make(map[string]domain.PaymentAttempt),
-		attemptsByIntent: make(map[string][]string),
-		idempotency:      make(map[string]idempotencyRecord),
-		outboxEvents:     make(map[string]domain.OutboxEvent),
+		intents:           make(map[string]domain.PaymentIntent),
+		methods:           make(map[string]domain.PaymentMethod),
+		attempts:          make(map[string]domain.PaymentAttempt),
+		attemptsByIntent:  make(map[string][]string),
+		idempotency:       make(map[string]idempotencyRecord),
+		outboxEvents:      make(map[string]domain.OutboxEvent),
+		webhookEndpoints:  make(map[string]domain.WebhookEndpoint),
+		webhookDeliveries: make(map[string]domain.WebhookDelivery),
+		webhookAttempts:   make(map[string][]domain.WebhookDeliveryAttempt),
 	}
 }
 

@@ -18,6 +18,25 @@ type OutboxRepository interface {
 	RetryOutboxEvent(eventID, workerID, lastError string, availableAt, now time.Time) error
 }
 
+// WebhookRepository owns endpoint configuration and per-destination delivery
+// state. FanOutOutboxEvent must atomically create deliveries and acknowledge
+// the claimed outbox event.
+type WebhookRepository interface {
+	CreateWebhookEndpoint(domain.WebhookEndpoint) error
+	GetWebhookEndpoint(id string) (domain.WebhookEndpoint, error)
+	ListWebhookEndpoints(eventType string) ([]domain.WebhookEndpoint, error)
+	ListAllWebhookEndpoints() ([]domain.WebhookEndpoint, error)
+	SetWebhookEndpointEnabled(id string, enabled bool, updatedAt time.Time) error
+	FanOutOutboxEvent(eventID, workerID string, endpointIDs []string, publishedAt time.Time) error
+	ClaimWebhookDeliveries(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.WebhookDeliveryJob, error)
+	CompleteWebhookDelivery(deliveryID, workerID string, httpStatus int, responseBody string, duration time.Duration, now time.Time) error
+	RetryWebhookDelivery(deliveryID, workerID string, httpStatus int, responseBody, lastError string, duration time.Duration, availableAt, now time.Time, maxAttempts int) error
+	GetWebhookDelivery(id string) (domain.WebhookDelivery, error)
+	ListWebhookDeliveries(endpointID string, limit int) ([]domain.WebhookDelivery, error)
+	ListWebhookDeliveryAttempts(deliveryID string) ([]domain.WebhookDeliveryAttempt, error)
+	ReplayWebhookDelivery(id string, now time.Time) error
+}
+
 var _ OutboxRepository = (*MemoryRepository)(nil)
 var _ OutboxRepository = (*PostgresRepository)(nil)
 
@@ -27,3 +46,6 @@ func validateOutboxEvent(event domain.OutboxEvent, aggregateID string) error {
 	}
 	return nil
 }
+
+var _ WebhookRepository = (*MemoryRepository)(nil)
+var _ WebhookRepository = (*PostgresRepository)(nil)

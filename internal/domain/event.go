@@ -2,7 +2,7 @@ package domain
 
 import "time"
 
-// OutboxEvent is an event that must be published after the database transaction
+// OutboxEvent is an event that must be fanned out after the database transaction
 // that changed its aggregate commits. Payload is the complete serialized event.
 type OutboxEvent struct {
 	ID          string     `json:"id"`
@@ -22,7 +22,8 @@ type OutboxEvent struct {
 const (
 	OutboxPending    = "pending"
 	OutboxProcessing = "processing"
-	OutboxDelivered  = "delivered"
+	OutboxDispatched = "dispatched"
+	OutboxDelivered  = "delivered" // retained for compatibility with the earlier repository API
 )
 
 func (e OutboxEvent) Clone() OutboxEvent {

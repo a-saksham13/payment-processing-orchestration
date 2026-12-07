@@ -26,17 +26,29 @@ type PaymentApplication interface {
 	ListAttempts(intentID string) ([]domain.PaymentAttempt, error)
 }
 
+type WebhookApplication interface {
+	CreateEndpoint(rawURL string, eventTypes []string) (domain.WebhookEndpoint, error)
+	GetEndpoint(id string) (domain.WebhookEndpoint, error)
+	ListEndpoints() ([]domain.WebhookEndpoint, error)
+	SetEndpointEnabled(id string, enabled bool) error
+	GetDelivery(id string) (domain.WebhookDelivery, error)
+	ListDeliveries(endpointID string, limit int) ([]domain.WebhookDelivery, error)
+	ListDeliveryAttempts(deliveryID string) ([]domain.WebhookDeliveryAttempt, error)
+	ReplayDelivery(id string) error
+}
+
 type Handler struct {
 	app         PaymentApplication
+	webhooks    WebhookApplication
 	idempotency store.IdempotencyRepository
 	logger      *slog.Logger
 }
 
-func NewHandler(app PaymentApplication, idempotency store.IdempotencyRepository, logger *slog.Logger) http.Handler {
+func NewHandler(app PaymentApplication, webhooks WebhookApplication, idempotency store.IdempotencyRepository, logger *slog.Logger) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	h := &Handler{app: app, idempotency: idempotency, logger: logger}
+	h := &Handler{app: app, webhooks: webhooks, idempotency: idempotency, logger: logger}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.health)
 	mux.HandleFunc("POST /v1/payment_methods", h.createPaymentMethod)
@@ -48,6 +60,15 @@ func NewHandler(app PaymentApplication, idempotency store.IdempotencyRepository,
 	mux.HandleFunc("POST /v1/payment_intents/{id}/complete_action", h.completeAction)
 	mux.HandleFunc("POST /v1/payment_intents/{id}/capture", h.capture)
 	mux.HandleFunc("POST /v1/payment_intents/{id}/cancel", h.cancel)
+	mux.HandleFunc("POST /v1/webhook_endpoints", h.createWebhookEndpoint)
+	mux.HandleFunc("GET /v1/webhook_endpoints", h.listWebhookEndpoints)
+	mux.HandleFunc("GET /v1/webhook_endpoints/{id}", h.getWebhookEndpoint)
+	mux.HandleFunc("POST /v1/webhook_endpoints/{id}/enable", h.enableWebhookEndpoint)
+	mux.HandleFunc("POST /v1/webhook_endpoints/{id}/disable", h.disableWebhookEndpoint)
+	mux.HandleFunc("GET /v1/webhook_endpoints/{id}/deliveries", h.listWebhookDeliveries)
+	mux.HandleFunc("GET /v1/webhook_deliveries/{id}", h.getWebhookDelivery)
+	mux.HandleFunc("GET /v1/webhook_deliveries/{id}/attempts", h.listWebhookDeliveryAttempts)
+	mux.HandleFunc("POST /v1/webhook_deliveries/{id}/replay", h.replayWebhookDelivery)
 	return h.withMiddleware(idempotencyMiddleware{store: h.idempotency}.wrap(mux))
 }
 
@@ -202,6 +223,113 @@ func (h *Handler) cancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, intent)
+}
+
+type createWebhookEndpointRequest struct {
+	URL        string   `json:"url"`
+	EventTypes []string `json:"event_types"`
+}
+
+func (h *Handler) createWebhookEndpoint(w http.ResponseWriter, r *http.Request) {
+	var req createWebhookEndpointRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	endpoint, err := h.webhooks.CreateEndpoint(req.URL, req.EventTypes)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	// The signing secret is returned only at creation. Subsequent endpoint
+	// retrievals intentionally omit it.
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"data":           endpoint,
+		"signing_secret": endpoint.SigningSecret,
+	})
+}
+
+func (h *Handler) listWebhookEndpoints(w http.ResponseWriter, _ *http.Request) {
+	endpoints, err := h.webhooks.ListEndpoints()
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": endpoints})
+}
+
+func (h *Handler) getWebhookEndpoint(w http.ResponseWriter, r *http.Request) {
+	endpoint, err := h.webhooks.GetEndpoint(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": endpoint})
+}
+
+func (h *Handler) enableWebhookEndpoint(w http.ResponseWriter, r *http.Request) {
+	h.setWebhookEndpointEnabled(w, r, true)
+}
+
+func (h *Handler) disableWebhookEndpoint(w http.ResponseWriter, r *http.Request) {
+	h.setWebhookEndpointEnabled(w, r, false)
+}
+
+func (h *Handler) setWebhookEndpointEnabled(w http.ResponseWriter, r *http.Request, enabled bool) {
+	if err := decodeEmptyOrJSON(w, r); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if err := h.webhooks.SetEndpointEnabled(r.PathValue("id"), enabled); err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": r.PathValue("id"), "enabled": enabled})
+}
+
+func (h *Handler) listWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
+	deliveries, err := h.webhooks.ListDeliveries(r.PathValue("id"), 100)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": deliveries})
+}
+
+func (h *Handler) getWebhookDelivery(w http.ResponseWriter, r *http.Request) {
+	delivery, err := h.webhooks.GetDelivery(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": delivery})
+}
+
+func (h *Handler) listWebhookDeliveryAttempts(w http.ResponseWriter, r *http.Request) {
+	attempts, err := h.webhooks.ListDeliveryAttempts(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": attempts})
+}
+
+func (h *Handler) replayWebhookDelivery(w http.ResponseWriter, r *http.Request) {
+	if err := decodeEmptyOrJSON(w, r); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	id := r.PathValue("id")
+	if err := h.webhooks.ReplayDelivery(id); err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	delivery, err := h.webhooks.GetDelivery(id)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"data": delivery})
 }
 
 func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {

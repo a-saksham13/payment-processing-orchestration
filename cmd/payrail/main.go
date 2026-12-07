@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,6 +17,7 @@ import (
 	"github.com/example/payrail/internal/processor"
 	"github.com/example/payrail/internal/service"
 	"github.com/example/payrail/internal/store"
+	"github.com/example/payrail/internal/worker"
 )
 
 func main() {
@@ -22,6 +25,10 @@ func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
+	}
+	host := strings.TrimSpace(os.Getenv("HOST"))
+	if host == "" {
+		host = "127.0.0.1"
 	}
 
 	startupCtx, startupCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -48,10 +55,11 @@ func main() {
 
 	paymentProcessor := processor.NewSimulatedProcessor()
 	paymentService := service.NewPaymentService(repository, paymentProcessor)
+	webhookService := service.NewWebhookService(repository)
 
 	server := &http.Server{
-		Addr:              ":" + port,
-		Handler:           httpapi.NewHandler(paymentService, idempotency, logger),
+		Addr:              net.JoinHostPort(host, port),
+		Handler:           httpapi.NewHandler(paymentService, webhookService, idempotency, logger),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -60,6 +68,28 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	hostname, _ := os.Hostname()
+	workerID := fmt.Sprintf("%s-%d", hostname, os.Getpid())
+	workerConfig := worker.DefaultConfig(workerID)
+	workerConfig.PollInterval = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_POLL_INTERVAL"), workerConfig.PollInterval)
+	workerConfig.BatchSize = worker.ParsePositiveInt(os.Getenv("WEBHOOK_BATCH_SIZE"), workerConfig.BatchSize)
+	workerConfig.Concurrency = worker.ParsePositiveInt(os.Getenv("WEBHOOK_CONCURRENCY"), workerConfig.Concurrency)
+	workerConfig.MaxAttempts = worker.ParsePositiveInt(os.Getenv("WEBHOOK_MAX_ATTEMPTS"), workerConfig.MaxAttempts)
+	workerConfig.LeaseDuration = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_LEASE_DURATION"), workerConfig.LeaseDuration)
+	workerConfig.RequestTimeout = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_REQUEST_TIMEOUT"), workerConfig.RequestTimeout)
+	workerConfig.BaseRetryDelay = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_BASE_RETRY_DELAY"), workerConfig.BaseRetryDelay)
+	workerConfig.MaxRetryDelay = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_MAX_RETRY_DELAY"), workerConfig.MaxRetryDelay)
+	webhookRunner, err := worker.NewWebhookRunner(repository, repository, workerConfig, logger)
+	if err != nil {
+		logger.Error("invalid webhook worker configuration", "error", err)
+		return
+	}
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		webhookRunner.Run(ctx)
+	}()
 
 	go func() {
 		<-ctx.Done()
@@ -70,11 +100,12 @@ func main() {
 		}
 	}()
 
-	logger.Info("PayRail API starting", "port", port, "storage", storageMode, "processor", "simulated")
+	logger.Info("PayRail API starting", "address", net.JoinHostPort(host, port), "storage", storageMode, "processor", "simulated")
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server stopped unexpectedly", "error", err)
-		os.Exit(1)
+		stop()
 	}
+	<-workerDone
 	logger.Info("PayRail API stopped")
 }
 

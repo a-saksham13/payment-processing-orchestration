@@ -34,5 +34,8 @@ func MapStoreError(err error, resource string) error {
 	if errors.Is(err, store.ErrNotFound) {
 		return NotFound(resource + " not found")
 	}
+	if errors.Is(err, store.ErrConflict) {
+		return Conflict(resource + " is in a state that does not allow this operation")
+	}
 	return err
 }

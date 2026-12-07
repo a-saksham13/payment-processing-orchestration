@@ -21,9 +21,18 @@ services:
       args:
         BUILD_TAGS: postgres
     environment:
+      HOST: 0.0.0.0
       PORT: "8080"
       LOG_LEVEL: info
       DATABASE_URL: postgres://payrail:payrail_dev_password@postgres:5432/payrail?sslmode=disable
+      WEBHOOK_POLL_INTERVAL: 500ms
+      WEBHOOK_BATCH_SIZE: 20
+      WEBHOOK_CONCURRENCY: 10
+      WEBHOOK_LEASE_DURATION: 30s
+      WEBHOOK_REQUEST_TIMEOUT: 8s
+      WEBHOOK_BASE_RETRY_DELAY: 1s
+      WEBHOOK_MAX_RETRY_DELAY: 5m
+      WEBHOOK_MAX_ATTEMPTS: 8
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

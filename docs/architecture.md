@@ -1,117 +1,112 @@
-# PayRail architecture: implementation 03
+# PayRail architecture: implementation 04
 
 ## Scope
 
-This milestone adds PostgreSQL persistence, database-backed idempotency, and a transactional outbox. The in-memory repository remains available for fast local development and unit tests.
+This milestone adds webhook endpoint registration, event fan-out, signed HTTP delivery, retry scheduling, dead-lettering, delivery history, and manual replay. It builds on the PostgreSQL transactional outbox from implementation 03.
 
-## Runtime modes
-
-- **In-memory:** `go run ./cmd/payrail`. No external database is needed. Process restart clears all state.
-- **PostgreSQL:** build with `-tags postgres` and set `DATABASE_URL`, or use `docker compose up --build`. The pgx `database/sql` driver is registered only in PostgreSQL builds. Migrations are embedded in the binary and applied at startup.
-
-## Request path
+## Runtime components
 
 ```text
-HTTP request
-    -> common HTTP middleware
-    -> idempotency middleware
-       -> database-backed reservation / replay (PostgreSQL mode)
-    -> HTTP handler
+Payment API
     -> PaymentService
-    -> Repository
-       -> payment_methods
-       -> payment_intents
-       -> payment_attempts
-       -> idempotency_records
+    -> Repository transaction
+       -> payment_intents / payment_attempts
        -> outbox_events
-    -> Simulated PaymentProcessor
+
+Webhook worker: fan-out loop
+    -> claim outbox event lease
+    -> find enabled subscribed endpoints
+    -> transactionally create webhook_deliveries
+    -> mark outbox event dispatched
+
+Webhook worker: delivery loop
+    -> claim delivery lease
+    -> sign exact event payload
+    -> HTTP POST destination
+    -> record immutable attempt
+       -> 2xx: delivered
+       -> non-2xx/network failure: retry with backoff
+       -> max attempts: dead_letter
+
+Operator / merchant API
+    -> inspect endpoints, deliveries, and attempts
+    -> replay a dead-letter delivery
 ```
 
-The service still serializes mutations with an in-process mutex. This protects one PayRail process, not multiple replicas. Database-level row locking or optimistic version checks are a future concurrency milestone.
+## Domain model
 
-## PostgreSQL schema
+- `OutboxEvent` records a payment lifecycle event and its immutable payload snapshot.
+- `WebhookEndpoint` records a destination URL, enabled state, event subscriptions, and signing secret.
+- `WebhookDelivery` is one event-to-one-endpoint delivery lifecycle.
+- `WebhookDeliveryAttempt` is an append-only record of one HTTP attempt.
 
-`internal/store/migrations/001_initial_schema.sql` creates:
+One outbox event can create multiple webhook deliveries. Each endpoint has an independent retry lifecycle, so one failing destination does not block another destination from receiving the same event.
 
-- `payment_methods`: synthetic card methods used by the simulator.
-- `payment_intents`: payment lifecycle state and amount fields.
-- `payment_attempts`: one row per processor attempt, with a unique `(payment_intent_id, attempt_number)` constraint.
-- `idempotency_records`: request fingerprints, in-progress reservations, and cached HTTP responses, keyed by `(scope, idempotency_key)`.
-- `outbox_events`: event payloads and delivery metadata.
-- `schema_migrations`: migration versions already applied.
+## Fan-out transaction
 
-The migration runner embeds SQL files, orders them by filename, and uses a transaction-scoped PostgreSQL advisory lock so multiple app instances do not simultaneously apply the same migration.
+`FanOutOutboxEvent` verifies the outbox lease, inserts one delivery per selected endpoint using a deterministic delivery ID, and marks the outbox event `dispatched` in one transaction. If the transaction fails, neither the deliveries nor the outbox acknowledgement commit. The `dispatched` status means fan-out completed; it does not mean destinations have received their webhooks.
 
-## Transactional outbox
+The unique constraint on `(event_id, endpoint_id)` is a second line of defence against duplicate fan-out. The deterministic delivery ID makes retries of the fan-out operation stable.
 
-Payment lifecycle events are produced by the service and persisted with the state transition that caused them.
+## Delivery worker and leases
 
-Two repository operations are important:
+The runner has two polling loops:
 
-1. `CreatePaymentIntentWithEvent` inserts the new PaymentIntent and `payment_intent.created` event in one transaction.
-2. `SavePaymentState` updates the PaymentIntent, optionally inserts/updates its PaymentAttempt, and optionally inserts an outbox event in one transaction.
+1. Fan-out loop: claims `outbox_events` and creates per-endpoint delivery rows.
+2. Delivery loop: claims `webhook_deliveries` and sends HTTP requests concurrently up to the configured process-local limit.
 
-If any database operation fails, the transaction rolls back. This avoids a local database state change committing without its corresponding event record.
+PostgreSQL claims use `FOR UPDATE SKIP LOCKED`. A claim increments the attempt count and assigns `locked_by` and `locked_until`. An expired lease can be reclaimed after a worker crash. Acknowledgement and retry operations verify that the caller still owns an unexpired lease.
 
-The event payload is a snapshot of the PaymentIntent at the time of the transition. Current event types include:
+The lease duration should exceed the HTTP request timeout. The defaults use a 30-second lease and an 8-second request timeout.
 
-- `payment_intent.created`
-- `payment_intent.requires_action`
-- `payment_intent.payment_failed`
-- `payment_intent.processing`
-- `payment_intent.amount_capturable_updated`
-- `payment_intent.succeeded`
-- `payment_intent.canceled`
+## Retry and dead-letter behaviour
 
-The outbox is not yet a webhook delivery system. It is a durable queue of events waiting for a future worker.
+All non-2xx responses and transport errors are retryable in this learning implementation. Retry delay uses capped exponential backoff with 0.5x-1.5x jitter. After `WEBHOOK_MAX_ATTEMPTS`, a delivery moves to `dead_letter`.
 
-## Outbox worker contract
+Each attempt is recorded in `webhook_delivery_attempts`, including HTTP status, a response-body excerpt, error text, duration, replay cycle, and attempt number. Replay is permitted only from `dead_letter`; it resets the current attempt counter, increments `replay_count`, and preserves earlier attempt records.
 
-`OutboxRepository` exposes the worker-facing operations:
+## Signature protocol
 
-- `ClaimOutboxEvents`: lease available events to a worker. PostgreSQL uses `FOR UPDATE SKIP LOCKED`, so concurrent workers claim different rows.
-- `MarkOutboxEventDelivered`: acknowledge an event only if the caller still owns its lease.
-- `RetryOutboxEvent`: return a failed delivery to pending with a future `available_at` timestamp.
+The worker sends `PayRail-Signature: t=<unix>,v1=<hex>` and computes HMAC-SHA256 over:
 
-A lease can expire and the event can be claimed again after a worker crash. This creates at-least-once delivery semantics; webhook consumers will still need deduplication by event ID.
+```text
+<unix_timestamp>.<exact_raw_request_body>
+```
 
-## Idempotency in PostgreSQL
+The `PayRail-Event-Id` and `PayRail-Delivery-Id` headers identify the stable event and the endpoint-specific delivery. Each retry uses the same payload and IDs but a fresh timestamp/signature. Receivers should verify the signature before decoding JSON, enforce a timestamp tolerance, and deduplicate by event ID.
 
-The reservation is inserted with `ON CONFLICT DO NOTHING` against the composite primary key `(scope, idempotency_key)`. A concurrent duplicate then reads the existing row and receives one of three outcomes:
+The included `internal/webhook` package implements signing and verification. `cmd/webhook-receiver` is a local example receiver.
 
-- Different request fingerprint: `409 idempotency_key_reused`.
-- Same fingerprint and still in progress: `409 idempotency_key_in_use`.
-- Same fingerprint and completed: replay the stored HTTP status, content type, and response body.
+## Delivery semantics
 
-The record is durable and shared across app instances. However, there is an important gap: the payment operation's transaction and the middleware's later response-cache update are not yet the same transaction. If the app crashes after the operation commits but before the response is cached, the record remains in progress. This preserves duplicate-execution safety but blocks retries until recovery. It is not equivalent to exactly-once processing.
+This is **at-least-once delivery**, not exactly-once delivery. A destination can accept a request and PayRail can crash before persisting the 2xx acknowledgement. The delivery lease will expire, and a later worker may send the same event again. Consumers must make event handling idempotent.
 
-## Processor boundary
+The stable `event_id` is the logical event identity. The stable `delivery_id` identifies that event's delivery to one endpoint. A replay creates another delivery attempt cycle but does not create a new logical event.
 
-The simulated processor remains external to database transactions. No database transaction is held open while an authorization or capture request is made. This is intentional: holding a database transaction across a network call would increase lock duration and still would not make the external operation atomic with PostgreSQL.
+## Security boundaries
 
-A processor timeout can therefore leave the external outcome uncertain. Stable processor operation IDs, processor-side idempotency, and reconciliation are required to resolve that case.
+- Webhook secrets are generated from cryptographic randomness and returned in the endpoint-creation response. Subsequent endpoint retrievals omit the secret.
+- Secrets are stored in plaintext in this learning implementation. Production systems should encrypt them at rest or use a secret-management service.
+- Plain HTTP is accepted only for localhost/loopback development URLs. Other endpoints must use HTTPS.
+- Redirects are not followed, to avoid forwarding signed requests to a redirect target.
+- The sample API has no merchant authentication/authorization and does not provide production-grade DNS/IP SSRF protections. Do not expose it to untrusted users or use it as a production payment service.
 
-## Event payload and state consistency
+## PostgreSQL schema additions
 
-Each outbox payload is a serialized event envelope containing its event ID, type, creation time, and a snapshot of the PaymentIntent under `data.object`.
+Migration `002_webhooks.sql` adds:
 
-The event is created only after the service has calculated the new state, then inserted in the same repository transaction as that state. The outbox is append-oriented: delivery metadata changes, but the event payload itself is not rewritten.
+- `webhook_endpoints`: endpoint URL, subscriptions, enabled state, secret.
+- `webhook_deliveries`: per-endpoint delivery status, retry counters, and lease state.
+- `webhook_delivery_attempts`: immutable HTTP attempt history.
+
+It also changes the outbox status constraint to distinguish `dispatched` from the legacy `delivered` state.
 
 ## Current limitations
 
-- Only simulated card PaymentMethods and processor outcomes are supported.
-- PostgreSQL build support requires `-tags postgres` because the pgx driver is an optional build-tagged dependency.
-- PostgreSQL integration tests have not been run in this development environment because no PostgreSQL server or Docker runtime is available.
-- Payment mutation serialization is process-local; multiple PayRail replicas can still race on the same PaymentIntent.
-- Idempotency response caching is a separate transaction from the payment operation; a process crash in between leaves an in-progress reservation.
-- Outbox events can be claimed and retried, but a delivery worker and webhook endpoint management do not exist yet.
-- Processor-side idempotency and reconciliation are not implemented.
-- Refunds, ledger, disputes, settlement, payouts, and multicapture are not implemented.
-
-## Next engineering questions
-
-1. How should the system recover a durable idempotency reservation after a process crash without risking a duplicate payment operation?
-2. Which PaymentIntent transitions must create webhook events, and what should each payload snapshot contain?
-3. Why must a webhook consumer deduplicate even though the outbox row is claimed under a lease?
-4. How should two PayRail replicas coordinate updates to one PaymentIntent?
-5. How will processor idempotency and reconciliation resolve an authorization/capture whose response was lost?
+- PostgreSQL runtime integration has not been exercised in this environment because Docker/PostgreSQL and outbound Go module downloads are unavailable. Run `docker compose up --build` locally to validate migrations and driver wiring.
+- The optional pgx driver is build-tagged (`postgres`) and must be downloaded on the machine building the PostgreSQL binary.
+- Payment mutation serialization remains process-local; two app replicas can still race on the same PaymentIntent.
+- Payment operation and cached HTTP idempotency response are not yet committed as one transaction; crash recovery for in-progress idempotency reservations is unfinished.
+- Processor-side idempotency and ambiguous outcome reconciliation are not implemented.
+- Secrets are not encrypted at rest, endpoint APIs are unauthenticated, and DNS-level SSRF controls are not production complete.
+- Ledger, refunds, disputes, settlement, payouts, and multicapture are not implemented.

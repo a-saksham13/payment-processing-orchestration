@@ -16,7 +16,7 @@ import (
 func TestCreatePaymentIntentRequestIsReplayed(t *testing.T) {
 	repository := store.NewMemoryRepository()
 	app := service.NewPaymentService(repository, processor.NewSimulatedProcessor())
-	handler := NewHandler(app, repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	handler := NewHandler(app, service.NewWebhookService(repository), repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 
 	body := []byte(`{"amount":12500,"currency":"INR","customer_id":"cus_idem"}`)
 	first := performIdempotentRequest(handler, http.MethodPost, "/v1/payment_intents", "create-1", body)
@@ -47,7 +47,7 @@ func TestCreatePaymentIntentRequestIsReplayed(t *testing.T) {
 func TestReusingKeyWithDifferentRequestIsRejected(t *testing.T) {
 	repository := store.NewMemoryRepository()
 	app := service.NewPaymentService(repository, processor.NewSimulatedProcessor())
-	handler := NewHandler(app, repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	handler := NewHandler(app, service.NewWebhookService(repository), repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 
 	firstBody := []byte(`{"amount":12500,"currency":"INR","customer_id":"cus_idem"}`)
 	first := performIdempotentRequest(handler, http.MethodPost, "/v1/payment_intents", "same-key", firstBody)
@@ -76,7 +76,7 @@ func TestConfirmReplayDoesNotCreateAnotherAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler := NewHandler(app, repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	handler := NewHandler(app, service.NewWebhookService(repository), repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	path := "/v1/payment_intents/" + intent.ID + "/confirm"
 	body := []byte(`{"payment_method_id":"` + method.ID + `"}`)
 
@@ -157,7 +157,7 @@ func TestConcurrentRequestWithSameKeyGetsInProgressResponse(t *testing.T) {
 func TestErrorResponseIsReplayedForSameKey(t *testing.T) {
 	repository := store.NewMemoryRepository()
 	app := service.NewPaymentService(repository, processor.NewSimulatedProcessor())
-	handler := NewHandler(app, repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	handler := NewHandler(app, service.NewWebhookService(repository), repository, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	body := []byte(`{"amount":1000,"currency":"INR","customer_id":"cus_error","unknown":true}`)
 
 	first := performIdempotentRequest(handler, http.MethodPost, "/v1/payment_intents", "invalid-create", body)

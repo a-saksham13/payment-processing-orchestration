@@ -123,11 +123,11 @@ func (r *PostgresRepository) runMigrations(ctx context.Context) error {
 
 func (r *PostgresRepository) CreatePaymentIntent(p domain.PaymentIntent) error {
 	_, err := r.db.Exec(`INSERT INTO payment_intents (
-		id, object, customer_id, payment_method_id, amount, currency, status,
+		id, object, customer_id, merchant_id, payment_method_id, amount, currency, status,
 		capture_method, confirmation_method, amount_capturable, amount_received,
-		last_payment_error, next_action, authorization_id, created_at, updated_at,
-		canceled_at, authentication_done, active_attempt_id
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$18,$19)`,
+		amount_refunded, amount_refund_pending, last_payment_error, next_action,
+		authorization_id, created_at, updated_at, canceled_at, authentication_done, active_attempt_id
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22)`,
 		paymentIntentArgs(p)...)
 	return mapSQLError(err)
 }
@@ -141,11 +141,11 @@ func (r *PostgresRepository) CreatePaymentIntentWithEvent(p domain.PaymentIntent
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO payment_intents (
-		id, object, customer_id, payment_method_id, amount, currency, status,
+		id, object, customer_id, merchant_id, payment_method_id, amount, currency, status,
 		capture_method, confirmation_method, amount_capturable, amount_received,
-		last_payment_error, next_action, authorization_id, created_at, updated_at,
-		canceled_at, authentication_done, active_attempt_id
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,$15,$16,$17,$18,$19)`, paymentIntentArgs(p)...); err != nil {
+		amount_refunded, amount_refund_pending, last_payment_error, next_action,
+		authorization_id, created_at, updated_at, canceled_at, authentication_done, active_attempt_id
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17,$18,$19,$20,$21,$22)`, paymentIntentArgs(p)...); err != nil {
 		_ = tx.Rollback()
 		return mapSQLError(err)
 	}
@@ -159,11 +159,11 @@ func (r *PostgresRepository) CreatePaymentIntentWithEvent(p domain.PaymentIntent
 func paymentIntentArgs(p domain.PaymentIntent) []any {
 	lastError, _ := json.Marshal(p.LastPaymentError)
 	nextAction, _ := json.Marshal(p.NextAction)
-	return []any{p.ID, p.Object, p.CustomerID, nullableString(p.PaymentMethodID), p.Amount,
+	return []any{p.ID, p.Object, p.CustomerID, p.MerchantID, nullableString(p.PaymentMethodID), p.Amount,
 		p.Currency, string(p.Status), string(p.CaptureMethod), string(p.ConfirmationMethod),
-		p.AmountCapturable, p.AmountReceived, nullableJSON(lastError), nullableJSON(nextAction),
-		nullableString(p.AuthorizationID), p.CreatedAt, p.UpdatedAt, p.CanceledAt,
-		p.AuthenticationDone, nullableString(p.ActiveAttemptID)}
+		p.AmountCapturable, p.AmountReceived, p.AmountRefunded, p.AmountRefundPending,
+		nullableJSON(lastError), nullableJSON(nextAction), nullableString(p.AuthorizationID),
+		p.CreatedAt, p.UpdatedAt, p.CanceledAt, p.AuthenticationDone, nullableString(p.ActiveAttemptID)}
 }
 
 func nullableJSON(value []byte) any {
@@ -180,9 +180,9 @@ func nullableString(value string) any {
 	return value
 }
 
-const paymentIntentColumns = `id, object, customer_id, COALESCE(payment_method_id,''), amount,
+const paymentIntentColumns = `id, object, customer_id, merchant_id, COALESCE(payment_method_id,''), amount,
 	currency, status, capture_method, confirmation_method, amount_capturable,
-	amount_received, last_payment_error, next_action, COALESCE(authorization_id,''),
+	amount_received, amount_refunded, amount_refund_pending, last_payment_error, next_action, COALESCE(authorization_id,''),
 	created_at, updated_at, canceled_at, authentication_done, COALESCE(active_attempt_id,'')`
 
 type rowScanner interface{ Scan(...any) error }
@@ -192,10 +192,10 @@ func scanPaymentIntent(row rowScanner) (domain.PaymentIntent, error) {
 	var status, captureMethod, confirmationMethod string
 	var lastError, nextAction []byte
 	var canceledAt sql.NullTime
-	err := row.Scan(&p.ID, &p.Object, &p.CustomerID, &p.PaymentMethodID, &p.Amount,
+	err := row.Scan(&p.ID, &p.Object, &p.CustomerID, &p.MerchantID, &p.PaymentMethodID, &p.Amount,
 		&p.Currency, &status, &captureMethod, &confirmationMethod, &p.AmountCapturable,
-		&p.AmountReceived, &lastError, &nextAction, &p.AuthorizationID, &p.CreatedAt,
-		&p.UpdatedAt, &canceledAt, &p.AuthenticationDone, &p.ActiveAttemptID)
+		&p.AmountReceived, &p.AmountRefunded, &p.AmountRefundPending, &lastError, &nextAction,
+		&p.AuthorizationID, &p.CreatedAt, &p.UpdatedAt, &canceledAt, &p.AuthenticationDone, &p.ActiveAttemptID)
 	if err != nil {
 		return domain.PaymentIntent{}, err
 	}
@@ -235,16 +235,17 @@ func updatePaymentIntent(executor sqlExecutor, p domain.PaymentIntent) error {
 	lastError, _ := json.Marshal(p.LastPaymentError)
 	nextAction, _ := json.Marshal(p.NextAction)
 	result, err := executor.Exec(`UPDATE payment_intents SET
-		object=$2, customer_id=$3, payment_method_id=$4, amount=$5, currency=$6,
-		status=$7, capture_method=$8, confirmation_method=$9, amount_capturable=$10,
-		amount_received=$11, last_payment_error=$12::jsonb, next_action=$13::jsonb,
-		authorization_id=$14, updated_at=$15, canceled_at=$16,
-		authentication_done=$17, active_attempt_id=$18 WHERE id=$1`,
-		p.ID, p.Object, p.CustomerID, nullableString(p.PaymentMethodID), p.Amount,
+		object=$2, customer_id=$3, merchant_id=$4, payment_method_id=$5, amount=$6, currency=$7,
+		status=$8, capture_method=$9, confirmation_method=$10, amount_capturable=$11,
+		amount_received=$12, amount_refunded=$13, amount_refund_pending=$14,
+		last_payment_error=$15::jsonb, next_action=$16::jsonb,
+		authorization_id=$17, updated_at=$18, canceled_at=$19,
+		authentication_done=$20, active_attempt_id=$21 WHERE id=$1`,
+		p.ID, p.Object, p.CustomerID, p.MerchantID, nullableString(p.PaymentMethodID), p.Amount,
 		p.Currency, string(p.Status), string(p.CaptureMethod), string(p.ConfirmationMethod),
-		p.AmountCapturable, p.AmountReceived, nullableJSON(lastError), nullableJSON(nextAction),
-		nullableString(p.AuthorizationID), p.UpdatedAt, p.CanceledAt, p.AuthenticationDone,
-		nullableString(p.ActiveAttemptID))
+		p.AmountCapturable, p.AmountReceived, p.AmountRefunded, p.AmountRefundPending,
+		nullableJSON(lastError), nullableJSON(nextAction), nullableString(p.AuthorizationID),
+		p.UpdatedAt, p.CanceledAt, p.AuthenticationDone, nullableString(p.ActiveAttemptID))
 	if err != nil {
 		return mapSQLError(err)
 	}

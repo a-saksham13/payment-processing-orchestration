@@ -20,6 +20,9 @@ var supportedWebhookEvents = map[string]struct{}{
 	"payment_intent.amount_capturable_updated": {},
 	"payment_intent.succeeded":                 {},
 	"payment_intent.canceled":                  {},
+	"refund.created":                           {},
+	"refund.updated":                           {},
+	"payout.paid":                              {},
 }
 
 type WebhookService struct {

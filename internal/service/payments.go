@@ -16,14 +16,22 @@ import (
 )
 
 type PaymentService struct {
-	repo      store.Repository
-	processor processor.PaymentProcessor
-	now       func() time.Time
-	mu        sync.Mutex // Serializes this single-process learning implementation.
+	repo             store.Repository
+	processor        processor.PaymentProcessor
+	processingFeeBPS int64
+	now              func() time.Time
+	mu               sync.Mutex // Serializes this single-process learning implementation.
 }
 
-func NewPaymentService(repo store.Repository, paymentProcessor processor.PaymentProcessor) *PaymentService {
-	return &PaymentService{repo: repo, processor: paymentProcessor, now: time.Now}
+func NewPaymentService(repo store.Repository, paymentProcessor processor.PaymentProcessor, feeBPS ...int64) *PaymentService {
+	bps := int64(290) // Illustrative local fee schedule, not Stripe pricing.
+	if len(feeBPS) > 0 {
+		bps = feeBPS[0]
+	}
+	if bps < 0 || bps > 10000 {
+		panic("processing fee basis points must be between 0 and 10000")
+	}
+	return &PaymentService{repo: repo, processor: paymentProcessor, processingFeeBPS: bps, now: time.Now}
 }
 
 func (s *PaymentService) CreatePaymentMethod(customerID string, methodType domain.PaymentMethodType, scenario domain.TestScenario) (domain.PaymentMethod, error) {
@@ -81,6 +89,7 @@ func (s *PaymentService) CreatePaymentIntent(amount int64, currency, customerID 
 		ID:                 newID("pi"),
 		Object:             "payment_intent",
 		CustomerID:         strings.TrimSpace(customerID),
+		MerchantID:         domain.DemoMerchantID,
 		Amount:             amount,
 		Currency:           currency,
 		Status:             domain.StatusRequiresPaymentMethod,
@@ -217,6 +226,8 @@ func (s *PaymentService) CompleteAction(ctx context.Context, intentID string) (d
 }
 
 func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentIntent, attempt domain.PaymentAttempt, method domain.PaymentMethod) (domain.PaymentIntent, error) {
+	var captured *domain.Capture
+	var captureJournal *domain.LedgerJournalEntry
 	result, err := s.processor.Authorize(ctx, processor.AuthorizationRequest{
 		PaymentIntentID: intent.ID,
 		PaymentMethod:   method,
@@ -259,7 +270,8 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 		if intent.CaptureMethod == domain.CaptureManual {
 			intent.Status = domain.StatusRequiresCapture
 		} else {
-			capture, captureErr := s.processor.Capture(ctx, processor.CaptureRequest{
+			captureResult, captureErr := s.processor.Capture(ctx, processor.CaptureRequest{
+				IdempotencyKey:  intent.ID + "/capture/1",
 				PaymentIntentID: intent.ID,
 				AuthorizationID: result.AuthorizationID,
 				Amount:          intent.Amount,
@@ -275,7 +287,10 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 				intent.AmountReceived = intent.Amount
 				intent.AmountCapturable = 0
 				attempt.Status = domain.AttemptCaptured
-				attempt.ProcessorReference = capture.ProcessorReference
+				attempt.ProcessorReference = captureResult.ProcessorReference
+				captureRecord, journal := s.buildCaptureAccounting(intent, captureResult, intent.Amount)
+				captured = &captureRecord
+				captureJournal = &journal
 			}
 		}
 	default:
@@ -299,6 +314,9 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 			eventType = "payment_intent.processing"
 		}
 	}
+	if captured != nil && captureJournal != nil {
+		return s.saveCapturedPaymentState(intent, &attempt, eventType, *captured, *captureJournal)
+	}
 	return s.savePaymentState(intent, &attempt, eventType)
 }
 
@@ -321,6 +339,7 @@ func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToC
 	}
 
 	result, err := s.processor.Capture(ctx, processor.CaptureRequest{
+		IdempotencyKey:  intent.ID + "/capture/1",
 		PaymentIntentID: intent.ID,
 		AuthorizationID: intent.AuthorizationID,
 		Amount:          amountToCapture,
@@ -344,7 +363,8 @@ func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToC
 	attempt.Status = domain.AttemptCaptured
 	attempt.ProcessorReference = result.ProcessorReference
 	attempt.UpdatedAt = s.now().UTC()
-	return s.savePaymentState(intent, &attempt, "payment_intent.succeeded")
+	captureRecord, journal := s.buildCaptureAccounting(intent, result, amountToCapture)
+	return s.saveCapturedPaymentState(intent, &attempt, "payment_intent.succeeded", captureRecord, journal)
 }
 
 func (s *PaymentService) Cancel(intentID string) (domain.PaymentIntent, error) {
@@ -393,6 +413,56 @@ func (s *PaymentService) loadActiveAttempt(intent domain.PaymentIntent) (domain.
 		}
 	}
 	return domain.PaymentAttempt{}, domain.PaymentMethod{}, Conflict("active payment attempt was not found")
+}
+
+func (s *PaymentService) buildCaptureAccounting(intent domain.PaymentIntent, result processor.CaptureResult, amount int64) (domain.Capture, domain.LedgerJournalEntry) {
+	capturedAt := s.now().UTC()
+	fee := calculateProcessingFee(amount, s.processingFeeBPS)
+	captureID := result.CaptureID
+	if captureID == "" {
+		captureID = newID("cap")
+	}
+	capture := domain.Capture{
+		ID: captureID, PaymentIntentID: intent.ID, MerchantID: intent.MerchantID,
+		ProcessorCaptureID: result.CaptureID, ProcessorReference: result.ProcessorReference,
+		Amount: amount, FeeAmount: fee, NetAmount: amount - fee,
+		Currency: intent.Currency, CapturedAt: capturedAt,
+	}
+	lines := []domain.LedgerLine{
+		{AccountCode: domain.AccountProcessorClearing, OwnerID: domain.SystemOwnerID, Debit: amount},
+	}
+	if capture.NetAmount > 0 {
+		lines = append(lines, domain.LedgerLine{AccountCode: domain.AccountMerchantPending, OwnerID: intent.MerchantID, Credit: capture.NetAmount})
+	}
+	if fee > 0 {
+		lines = append(lines, domain.LedgerLine{AccountCode: domain.AccountProcessingFeeRevenue, OwnerID: domain.SystemOwnerID, Credit: fee})
+	}
+	journal := domain.LedgerJournalEntry{
+		ID: newID("je"), MerchantID: intent.MerchantID, ReferenceType: "capture",
+		ReferenceID: capture.ID, Currency: intent.Currency,
+		Description: "Captured payment and allocated processing fee",
+		Lines:       lines, CreatedAt: capturedAt,
+	}
+	return capture, journal
+}
+
+func calculateProcessingFee(amount, basisPoints int64) int64 {
+	if amount <= 0 || basisPoints <= 0 {
+		return 0
+	}
+	// Quotient/remainder arithmetic avoids overflowing amount*basisPoints.
+	whole := (amount / 10000) * basisPoints
+	remainder := ((amount%10000)*basisPoints + 5000) / 10000 // half-up rounding
+	return whole + remainder
+}
+
+func (s *PaymentService) saveCapturedPaymentState(intent domain.PaymentIntent, attempt *domain.PaymentAttempt, eventType string, capture domain.Capture, journal domain.LedgerJournalEntry) (domain.PaymentIntent, error) {
+	intent.UpdatedAt = s.now().UTC()
+	event := s.newPaymentEvent(eventType, intent)
+	if err := s.repo.SaveCapturedPaymentState(intent, attempt, event, capture, journal); err != nil {
+		return domain.PaymentIntent{}, Internal("could not save captured payment and ledger journal")
+	}
+	return intent.Clone(), nil
 }
 
 func (s *PaymentService) savePaymentState(intent domain.PaymentIntent, attempt *domain.PaymentAttempt, eventType string) (domain.PaymentIntent, error) {

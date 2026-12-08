@@ -1,112 +1,164 @@
-# PayRail architecture: implementation 04
+# PayRail architecture: implementation 05
 
 ## Scope
 
-This milestone adds webhook endpoint registration, event fan-out, signed HTTP delivery, retry scheduling, dead-lettering, delivery history, and manual replay. It builds on the PostgreSQL transactional outbox from implementation 03.
+This milestone completes the learning project's core financial flow: durable capture records, a double-entry ledger, partial/full refunds, merchant balance views, settlement batches, and payout records. It builds on the PaymentIntent lifecycle and transactional webhook outbox from implementations 01-04.
 
-## Runtime components
+## Financial data flow
 
 ```text
-Payment API
-    -> PaymentService
-    -> Repository transaction
-       -> payment_intents / payment_attempts
-       -> outbox_events
+PaymentIntent confirmed and authorized
+    -> processor capture (stable operation idempotency key)
+    -> PaymentIntent + PaymentAttempt + Capture + LedgerJournal + outbox event
+       committed in one local database transaction
 
-Webhook worker: fan-out loop
-    -> claim outbox event lease
-    -> find enabled subscribed endpoints
-    -> transactionally create webhook_deliveries
-    -> mark outbox event dispatched
+Refund requested
+    -> lock PaymentIntent and merchant ledger accounts
+    -> reserve refund amount (pending balance first, then available)
+    -> create Refund(pending) + reservation journal + refund.created event
+       committed together
+    -> call simulated processor with stable refund ID as idempotency key
+    -> on success: Refund(succeeded) + amount_refunded update
+       + completion journal + refund.updated event committed together
+    -> on ambiguous processor error: keep refund pending and funds reserved
 
-Webhook worker: delivery loop
-    -> claim delivery lease
-    -> sign exact event payload
-    -> HTTP POST destination
-    -> record immutable attempt
-       -> 2xx: delivered
-       -> non-2xx/network failure: retry with backoff
-       -> max attempts: dead_letter
+Settlement batch
+    -> lock pending/available ledger accounts
+    -> move current positive merchant_pending balance to merchant_available
+    -> mark the batch's capture records as settled
+    -> persist batch + balanced journal together
 
-Operator / merchant API
-    -> inspect endpoints, deliveries, and attempts
-    -> replay a dead-letter delivery
+Payout
+    -> lock merchant_available and payout-in-transit accounts
+    -> reserve available funds into merchant_payout_in_transit
+    -> persist payout + journal together
+    -> explicit local simulation marks payout paid
+    -> move in-transit amount out and create payout.paid outbox event
 ```
 
 ## Domain model
 
-- `OutboxEvent` records a payment lifecycle event and its immutable payload snapshot.
-- `WebhookEndpoint` records a destination URL, enabled state, event subscriptions, and signing secret.
-- `WebhookDelivery` is one event-to-one-endpoint delivery lifecycle.
-- `WebhookDeliveryAttempt` is an append-only record of one HTTP attempt.
+- `Capture`: one final capture record per PaymentIntent in this version, including gross amount, fee, net amount, and optional settlement batch. It can be inspected at `GET /v1/payment_intents/{id}/capture`.
+- `Refund`: one full or partial refund. `pending` means funds are reserved locally while the processor outcome is unresolved; `succeeded` means the simulated processor completed it.
+- `LedgerJournalEntry`: an immutable journal containing balanced debit/credit lines.
+- `Balance`: a projection of ledger postings, not an independently mutable balance counter.
+- `SettlementBatch`: groups unsettled capture records and moves merchant funds from pending to available.
+- `Payout`: reserves available funds and later records the simulated completion of the bank transfer.
 
-One outbox event can create multiple webhook deliveries. Each endpoint has an independent retry lifecycle, so one failing destination does not block another destination from receiving the same event.
+## Ledger accounts and postings
 
-## Fan-out transaction
+All monetary values are integer minor units. The journal is the source of truth. Merchant credit-normal balances are derived as credits minus debits.
 
-`FanOutOutboxEvent` verifies the outbox lease, inserts one delivery per selected endpoint using a deterministic delivery ID, and marks the outbox event `dispatched` in one transaction. If the transaction fails, neither the deliveries nor the outbox acknowledgement commit. The `dispatched` status means fan-out completed; it does not mean destinations have received their webhooks.
+| Account | Owner | Normal side | Use |
+|---|---|---|---|
+| `processor_clearing` | `system` | Debit | Funds received/held in the simulated processor clearing account |
+| `merchant_pending` | Merchant | Credit | Captured net funds awaiting settlement |
+| `merchant_available` | Merchant | Credit | Funds eligible for payout |
+| `processing_fee_revenue` | `system` | Credit | Simulated processing fee |
+| `merchant_refund_payable` | Merchant | Credit | Merchant funds reserved for a pending refund |
+| `merchant_payout_in_transit` | Merchant | Credit | Merchant funds reserved for an initiated payout |
 
-The unique constraint on `(event_id, endpoint_id)` is a second line of defence against duplicate fan-out. The deterministic delivery ID makes retries of the fan-out operation stable.
-
-## Delivery worker and leases
-
-The runner has two polling loops:
-
-1. Fan-out loop: claims `outbox_events` and creates per-endpoint delivery rows.
-2. Delivery loop: claims `webhook_deliveries` and sends HTTP requests concurrently up to the configured process-local limit.
-
-PostgreSQL claims use `FOR UPDATE SKIP LOCKED`. A claim increments the attempt count and assigns `locked_by` and `locked_until`. An expired lease can be reclaimed after a worker crash. Acknowledgement and retry operations verify that the caller still owns an unexpired lease.
-
-The lease duration should exceed the HTTP request timeout. The defaults use a 30-second lease and an 8-second request timeout.
-
-## Retry and dead-letter behaviour
-
-All non-2xx responses and transport errors are retryable in this learning implementation. Retry delay uses capped exponential backoff with 0.5x-1.5x jitter. After `WEBHOOK_MAX_ATTEMPTS`, a delivery moves to `dead_letter`.
-
-Each attempt is recorded in `webhook_delivery_attempts`, including HTTP status, a response-body excerpt, error text, duration, replay cycle, and attempt number. Replay is permitted only from `dead_letter`; it resets the current attempt counter, increments `replay_count`, and preserves earlier attempt records.
-
-## Signature protocol
-
-The worker sends `PayRail-Signature: t=<unix>,v1=<hex>` and computes HMAC-SHA256 over:
+Capture journal:
 
 ```text
-<unix_timestamp>.<exact_raw_request_body>
+Dr processor_clearing        gross capture
+Cr merchant_pending           gross capture - fee
+Cr processing_fee_revenue     fee
 ```
 
-The `PayRail-Event-Id` and `PayRail-Delivery-Id` headers identify the stable event and the endpoint-specific delivery. Each retry uses the same payload and IDs but a fresh timestamp/signature. Receivers should verify the signature before decoding JSON, enforce a timestamp tolerance, and deduplicate by event ID.
+Refund reservation journal:
 
-The included `internal/webhook` package implements signing and verification. `cmd/webhook-receiver` is a local example receiver.
+```text
+Dr merchant_pending           amount allocated from pending
+Dr merchant_available         remainder allocated from available
+Cr merchant_refund_payable    total refund amount
+```
 
-## Delivery semantics
+Refund completion journal:
 
-This is **at-least-once delivery**, not exactly-once delivery. A destination can accept a request and PayRail can crash before persisting the 2xx acknowledgement. The delivery lease will expire, and a later worker may send the same event again. Consumers must make event handling idempotent.
+```text
+Dr merchant_refund_payable    refund amount
+Cr processor_clearing         refund amount
+```
 
-The stable `event_id` is the logical event identity. The stable `delivery_id` identifies that event's delivery to one endpoint. A replay creates another delivery attempt cycle but does not create a new logical event.
+Settlement journal:
 
-## Security boundaries
+```text
+Dr merchant_pending
+Cr merchant_available
+```
 
-- Webhook secrets are generated from cryptographic randomness and returned in the endpoint-creation response. Subsequent endpoint retrievals omit the secret.
-- Secrets are stored in plaintext in this learning implementation. Production systems should encrypt them at rest or use a secret-management service.
-- Plain HTTP is accepted only for localhost/loopback development URLs. Other endpoints must use HTTPS.
-- Redirects are not followed, to avoid forwarding signed requests to a redirect target.
-- The sample API has no merchant authentication/authorization and does not provide production-grade DNS/IP SSRF protections. Do not expose it to untrusted users or use it as a production payment service.
+Payout initiation journal:
+
+```text
+Dr merchant_available
+Cr merchant_payout_in_transit
+```
+
+Payout completion journal:
+
+```text
+Dr merchant_payout_in_transit
+Cr processor_clearing
+```
+
+Every journal is validated for debit/credit balance and then checked by the repository against the exact accounts and amounts expected for that operation. A mathematically balanced journal posted to the wrong accounts is rejected. PostgreSQL stores journal headers, account rows, and posting rows. The repository exposes insert operations, not update/delete operations, for journal entries. Balances are calculated by aggregating postings.
+
+## Processing fees
+
+The default local simulator fee is 290 basis points (2.90%), configurable through `PROCESSING_FEE_BPS` from 0 to 10000. It is rounded half-up in minor units and is explicitly an educational assumption, not Stripe pricing or a real payment method's fee. The capture record stores gross, fee, and net amounts.
+
+## Refund reservation and idempotency
+
+A refund is reserved before calling the simulated processor. The repository transaction locks the PaymentIntent and merchant ledger accounts, checks that the amount does not exceed the captured amount remaining after successful and pending refunds, verifies the pending-balance allocation, increments `amount_refund_pending`, inserts a pending refund, posts the reservation journal, and inserts `refund.created`.
+
+The processor request uses the stable refund ID as its idempotency key. The simulated processor caches the result and rejects key reuse with different parameters. On success, a second repository transaction moves the reserved amount out of refund payable, updates PaymentIntent refund totals, marks the Refund succeeded, posts the completion journal, and inserts `refund.updated`.
+
+An error from the processor is treated as an unknown outcome rather than a definitive failure: the refund remains pending and its funds remain reserved. A future reconciliation feature must resolve that state. The simulator does not currently have a processor-side refund failure scenario.
+
+## Settlement and payout simulation
+
+This project uses one demo merchant, `merch_demo`. A settlement batch immediately moves the current positive pending ledger balance to available. Its amount is based on the ledger balance after any refund reservations, rather than simply summing gross capture amounts. The repository locks merchant balance accounts and capture rows before committing the batch and journal. It also verifies that the pending-balance snapshot and complete unsettled-capture set have not changed since the service prepared the batch; stale snapshots are rejected and can be retried.
+
+Payout creation locks the available and in-transit accounts and checks the requested amount against the ledger-derived available balance. It reserves funds by moving them into `merchant_payout_in_transit`. `POST /v1/payouts/{id}/mark_paid` is an explicit simulation operation; it does not contact a bank. Completion creates `payout.paid` in the outbox.
+
+## API additions
+
+- `GET /v1/payment_intents/{id}/capture`
+- `POST /v1/refunds`
+- `GET /v1/refunds/{id}`
+- `GET /v1/payment_intents/{id}/refunds`
+- `GET /v1/balance`
+- `GET /v1/ledger/journals`
+- `POST /v1/settlement_batches`
+- `GET /v1/settlement_batches/{id}`
+- `POST /v1/payouts`
+- `GET /v1/payouts/{id}`
+- `POST /v1/payouts/{id}/mark_paid`
+
+All POST operations are wrapped by the existing API idempotency middleware. Refund and payout state changes also use stable operation IDs in the simulated processor where applicable.
 
 ## PostgreSQL schema additions
 
-Migration `002_webhooks.sql` adds:
+Migration `003_financial_core.sql` adds:
 
-- `webhook_endpoints`: endpoint URL, subscriptions, enabled state, secret.
-- `webhook_deliveries`: per-endpoint delivery status, retry counters, and lease state.
-- `webhook_delivery_attempts`: immutable HTTP attempt history.
+- Merchant ID and refund totals to `payment_intents`.
+- `captures` and `refunds`.
+- `ledger_accounts`, `ledger_journal_entries`, and `ledger_postings`.
+- `settlement_batches` and `payouts`.
+- Constraints on non-negative amounts, refund totals, balanced journal validation in the application, unique references, and capture/batch relationships.
 
-It also changes the outbox status constraint to distinguish `dispatched` from the legacy `delivered` state.
+The capture/payment state/event, refund reservation, refund completion, settlement, payout creation, and payout completion each persist their related records in database transactions.
 
 ## Current limitations
 
-- PostgreSQL runtime integration has not been exercised in this environment because Docker/PostgreSQL and outbound Go module downloads are unavailable. Run `docker compose up --build` locally to validate migrations and driver wiring.
-- The optional pgx driver is build-tagged (`postgres`) and must be downloaded on the machine building the PostgreSQL binary.
-- Payment mutation serialization remains process-local; two app replicas can still race on the same PaymentIntent.
-- Payment operation and cached HTTP idempotency response are not yet committed as one transaction; crash recovery for in-progress idempotency reservations is unfinished.
-- Processor-side idempotency and ambiguous outcome reconciliation are not implemented.
-- Secrets are not encrypted at rest, endpoint APIs are unauthenticated, and DNS-level SSRF controls are not production complete.
-- Ledger, refunds, disputes, settlement, payouts, and multicapture are not implemented.
+- The PostgreSQL migration and runtime paths have not been executed in this environment because Docker/PostgreSQL and outbound Go module downloads are unavailable. Run `docker compose up --build` locally to verify the pgx driver, migration 003, and real transaction behaviour.
+- The optional pgx driver is build-tagged (`postgres`). The starting project ZIP does not include `go.sum`; this environment could not reach the Go module proxy to generate it.
+- The financial model has one demo merchant (`merch_demo`) and no merchant authentication/authorization. Do not expose these endpoints to untrusted callers.
+- One final capture per PaymentIntent is supported. Multicapture is not implemented.
+- Processing fees are illustrative, percentage-only, and configurable; they are not Stripe pricing.
+- Settlement is immediate and manual. Payout completion is simulated; no bank or payment processor payout API is called.
+- Refunds with ambiguous processor outcomes remain pending with funds reserved. Refund reconciliation is not implemented yet.
+- The simulated processor is idempotent for capture and refund operation keys, but the external processor adapter/reconciliation architecture is not implemented.
+- The ledger does not yet model disputes, chargebacks, reserves, payout failures, taxes, negative-balance recovery, or bank-statement reconciliation.
+- Payment mutation serialization remains process-local; multi-instance PaymentIntent state races need database-level concurrency control in the reliability phase.

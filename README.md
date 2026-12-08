@@ -2,7 +2,7 @@
 
 A small payment-processing backend project that models a PaymentIntent-style lifecycle and the reliability concerns around it.
 
-**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, and manual replay.
+**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, double-entry financial ledger, refunds, settlement and payout simulation.
 
 ## What is implemented
 
@@ -27,15 +27,24 @@ A small payment-processing backend project that models a PaymentIntent-style lif
 - Retry non-2xx responses and network errors using capped exponential backoff with jitter.
 - Move exhausted deliveries to a dead-letter state and expose a manual replay API.
 - Retain immutable delivery-attempt history, response status/body, errors, and duration.
+- Record each successful capture with gross amount, illustrative processing fee, net proceeds, and settlement metadata.
+- Post append-only, double-entry ledger journals and derive merchant balances from ledger postings.
+- Create full and partial refunds with a reservation journal before calling the idempotent simulated processor.
+- Preserve pending refund reservations when the processor outcome is ambiguous.
+- Create immediate settlement batches that move pending funds to available, with stale-snapshot validation.
+- Create payout records that reserve available funds and support an explicit simulated paid transition.
+- Inspect captures, refunds, balances, ledger journals, settlement batches, and payouts through the API.
+- Validate that each journal is both balanced and posted to the exact expected accounts and amounts.
 - Validate request JSON and reject unknown fields.
 
 ## Not implemented yet
 
-- Processor-side idempotency and reconciliation of ambiguous authorization/capture outcomes.
+- Integration with a real processor's idempotency API and durable reconciliation of ambiguous authorization, capture, and refund outcomes. The simulated capture/refund adapter caches stable operation keys in process for deterministic learning tests.
 - Replacement of the service-wide in-process payment mutation mutex with database-level multi-instance concurrency control.
 - Authentication/authorization for merchant-facing APIs, encrypted webhook-secret storage, and comprehensive production-grade SSRF controls. This project is a local learning simulator and must not be exposed as an untrusted public service.
 - Real Stripe API integration or actual payment-method collection.
-- Ledger, refunds, disputes, settlement, payouts, multicapture, and asynchronous payment methods.
+- Disputes, chargebacks, reserves, payout failures, multicapture, and asynchronous payment methods.
+- Refund reconciliation after an ambiguous processor outcome, real bank settlement/payout integration, and production accounting controls.
 
 The in-memory mode is useful for quick local learning and tests, but state disappears on restart. PostgreSQL mode is the durable path.
 
@@ -352,6 +361,7 @@ This version models a single final capture. After capture, the PaymentIntent bec
 | `POST` | `/v1/payment_intents/{id}/confirm` | Confirm or re-confirm a PaymentIntent |
 | `POST` | `/v1/payment_intents/{id}/complete_action` | Complete the simulated authentication step |
 | `POST` | `/v1/payment_intents/{id}/capture` | Capture an authorized payment |
+| `GET` | `/v1/payment_intents/{id}/capture` | Retrieve gross, fee, net, and settlement capture record |
 | `POST` | `/v1/payment_intents/{id}/cancel` | Cancel an eligible PaymentIntent |
 | `POST` | `/v1/webhook_endpoints` | Register a signed webhook destination |
 | `GET` | `/v1/webhook_endpoints` | List webhook destinations |
@@ -362,6 +372,16 @@ This version models a single final capture. After capture, the PaymentIntent bec
 | `GET` | `/v1/webhook_deliveries/{id}` | Retrieve one delivery |
 | `GET` | `/v1/webhook_deliveries/{id}/attempts` | Inspect immutable HTTP attempt history |
 | `POST` | `/v1/webhook_deliveries/{id}/replay` | Replay a dead-letter delivery |
+| `POST` | `/v1/refunds` | Create a full or partial refund |
+| `GET` | `/v1/refunds/{id}` | Retrieve a refund |
+| `GET` | `/v1/payment_intents/{id}/refunds` | List refunds for a PaymentIntent |
+| `GET` | `/v1/balance` | Inspect pending, available, refund-reserved, and payout-in-transit balances |
+| `GET` | `/v1/ledger/journals` | Inspect append-only journal entries |
+| `POST` | `/v1/settlement_batches` | Simulate moving pending funds to available |
+| `GET` | `/v1/settlement_batches/{id}` | Retrieve a settlement batch |
+| `POST` | `/v1/payouts` | Reserve available funds for payout |
+| `GET` | `/v1/payouts/{id}` | Retrieve payout status |
+| `POST` | `/v1/payouts/{id}/mark_paid` | Complete the simulated payout
 
 All POST endpoints require `Content-Type: application/json`. Empty-action requests should send `{}`. They accept an optional `Idempotency-Key` header.
 
@@ -375,10 +395,10 @@ payrail/
 │   ├── domain/              # Payment entities, events, enums and validation
 │   ├── httpapi/             # HTTP routes, JSON parsing and idempotency middleware
 │   ├── processor/           # Processor interface and deterministic simulator
-│   ├── service/             # Payment lifecycle and webhook endpoint services
+│   ├── service/             # Payment lifecycle, webhook, refund, ledger, and payout workflows
 │   ├── webhook/             # Timestamped HMAC signature creation and verification
 │   ├── worker/              # Outbox fan-out and concurrent webhook delivery workers
-│   └── store/               # In-memory and PostgreSQL repositories, outbox and migrations
+│   └── store/               # In-memory and PostgreSQL repositories, ledger, outbox, and migrations
 │       └── migrations/      # Versioned PostgreSQL schema migrations
 ├── docs/                    # Architecture and implementation notes
 ├── examples/                # Example API requests
@@ -408,3 +428,123 @@ make test-race
 make vet
 make fmt
 ```
+
+## Captures, ledger, refunds, settlement, and payouts
+
+The financial core uses one simulated merchant account, `merch_demo`, so you can inspect the accounting without introducing authentication or multi-tenant authorization yet. All amounts are integer minor units. For example, `49900` means INR 499.00.
+
+The simulated processing fee defaults to 290 basis points (2.90%) and is an educational assumption only. It is not Stripe pricing, a card-network fee schedule, or a quote for any real payment method. Set `PROCESSING_FEE_BPS=0` to disable it, or choose another integer from `0` to `10000`.
+
+A successful capture creates a `captures` row and an append-only double-entry journal in the same database transaction as the PaymentIntent update and `payment_intent.succeeded` outbox event. With the default fee, a captured INR 499.00 payment is posted as:
+
+| Account | Debit | Credit |
+|---|---:|---:|
+| Processor clearing | 49900 | - |
+| Merchant pending | - | 48453 |
+| Processing fee revenue | - | 1447 |
+
+The journal balances: total debits equal total credits. Merchant balances are derived from ledger postings; they are not mutable counters.
+
+### Captures
+
+Retrieve the capture record for a PaymentIntent. It includes the gross captured amount, simulated fee, net merchant proceeds, and settlement batch (once settled):
+
+```bash
+curl http://localhost:8080/v1/payment_intents/pi_REPLACE/capture
+```
+
+### Refunds
+
+Create a partial refund (amount is in minor units):
+
+```bash
+curl -sS http://localhost:8080/v1/refunds \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: order-123-refund-1' \
+  -d '{
+    "payment_intent_id": "pi_REPLACE",
+    "amount": 10000,
+    "reason": "requested_by_customer"
+  }'
+```
+
+Supported reasons are `requested_by_customer`, `duplicate`, and `fraudulent`. Omit `amount` or use `0` to refund the remaining captured amount. A refund cannot exceed `amount_received - amount_refunded - amount_refund_pending`.
+
+Refunds reserve merchant funds first. The reservation moves the amount from pending/available merchant balance into `merchant_refund_payable`. The simulated processor is then called using the refund ID as its idempotency key. On success, a second journal moves the reserved amount out of `merchant_refund_payable` and reduces processor clearing. This two-stage design means an ambiguous processor response leaves the refund in `pending` with funds reserved; it does not incorrectly report a failure or make those funds available for payout.
+
+Inspect a refund and a PaymentIntent's refund history:
+
+```bash
+curl http://localhost:8080/v1/refunds/RE_REPLACE
+curl http://localhost:8080/v1/payment_intents/pi_REPLACE/refunds
+```
+
+The refund API returns `201 Created` when the simulated processor completes synchronously, or `202 Accepted` when the result remains pending/unknown.
+
+### Balance and ledger inspection
+
+```bash
+curl 'http://localhost:8080/v1/balance?currency=INR'
+curl 'http://localhost:8080/v1/ledger/journals?currency=INR'
+```
+
+The balance response separates:
+
+- `pending`: captured merchant funds not yet included in a settlement batch.
+- `available`: funds that have been moved through the settlement simulation and can be requested for payout.
+- `refunds_pending`: funds reserved for refunds whose processor outcome has not yet been finalized.
+- `in_transit`: funds reserved for a payout that has not yet been marked paid.
+
+The ledger endpoint returns journal entries and their debit/credit lines. Ledger journals are append-only in the application: no API updates or deletes journal entries.
+
+### Settlement batches
+
+Run a settlement simulation for the merchant's current positive pending ledger balance:
+
+```bash
+curl -sS http://localhost:8080/v1/settlement_batches \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: settlement-INR-1' \
+  -d '{"currency":"INR"}'
+```
+
+The batch records the amount and count of unsettled capture records it groups. Its journal debits `merchant_pending` and credits `merchant_available`. The amount is based on the current pending ledger balance, so refunds reserved before settlement reduce the amount moved into available balance. The simulation completes the batch immediately; it does not model real-world clearing windows, bank holidays, or network settlement files.
+
+Retrieve a batch:
+
+```bash
+curl http://localhost:8080/v1/settlement_batches/SB_REPLACE
+```
+
+### Payout records
+
+Create a payout for a specific amount, or omit/zero the amount to request the entire positive available balance:
+
+```bash
+curl -sS http://localhost:8080/v1/payouts \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: payout-INR-1' \
+  -d '{"currency":"INR","amount":10000,"destination":"bank_demo"}'
+```
+
+Creating the payout moves funds from `merchant_available` to `merchant_payout_in_transit`. This reserves the funds so another payout cannot spend them. Since there is no bank integration, use the explicit simulation endpoint to mark the payout as paid:
+
+```bash
+curl -X POST http://localhost:8080/v1/payouts/PO_REPLACE/mark_paid \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: payout-INR-1-mark-paid' \
+  -d '{}'
+```
+
+The completion journal debits `merchant_payout_in_transit`, credits processor clearing, and writes the `payout.paid` outbox event. Retrieve the payout with `GET /v1/payouts/{id}`.
+
+### Accounting model and current boundaries
+
+- Captures use one final capture per PaymentIntent. Multicapture is not implemented.
+- The processing fee is a configurable percentage in basis points, rounded half-up to the currency's minor unit. There is no fixed fee component.
+- The simulated processor's capture and refund operations are idempotent by stable operation key and reject reuse of a key with different parameters.
+- Refund reservation debits pending funds first, then available funds. A refund can make available balance negative when the merchant must fund a refund beyond net proceeds (for example, because the original processing fee was withheld).
+- Settlement is a manual, immediate simulation that transfers the current positive pending ledger balance to available.
+- Payout creation reserves available funds; `mark_paid` simulates the later external bank transfer.
+- The project has one demo merchant ID (`merch_demo`). Merchant authentication, authorization, onboarding, and isolation are not implemented. Do not expose these financial APIs to untrusted callers.
+- The ledger is append-only through the application interfaces, but this is a learning system, not a production accounting platform. It does not yet implement chargebacks, reserves, negative-balance recovery, payout failures, tax treatment, reconciliation with bank statements, or production-grade processor idempotency recovery.

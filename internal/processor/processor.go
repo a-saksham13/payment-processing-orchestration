@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/example/payrail/internal/domain"
@@ -35,6 +36,7 @@ type AuthorizationResult struct {
 }
 
 type CaptureRequest struct {
+	IdempotencyKey  string
 	PaymentIntentID string
 	AuthorizationID string
 	Amount          int64
@@ -46,19 +48,46 @@ type CaptureResult struct {
 	ProcessorReference string
 }
 
+type RefundRequest struct {
+	IdempotencyKey  string
+	RefundID        string
+	PaymentIntentID string
+	CaptureID       string
+	Amount          int64
+	Currency        string
+}
+
+type RefundResult struct {
+	ProcessorReference string
+}
+
 type PaymentProcessor interface {
 	Authorize(ctx context.Context, req AuthorizationRequest) (AuthorizationResult, error)
 	Capture(ctx context.Context, req CaptureRequest) (CaptureResult, error)
+	Refund(ctx context.Context, req RefundRequest) (RefundResult, error)
 }
 
 // SimulatedProcessor provides deterministic outcomes for local learning and tests.
 // It never handles real card data or contacts a banking network.
+type captureCacheEntry struct {
+	request CaptureRequest
+	result  CaptureResult
+}
+
+type refundCacheEntry struct {
+	request RefundRequest
+	result  RefundResult
+}
+
 type SimulatedProcessor struct {
 	sequence atomic.Uint64
+	mu       sync.Mutex
+	captures map[string]captureCacheEntry
+	refunds  map[string]refundCacheEntry
 }
 
 func NewSimulatedProcessor() *SimulatedProcessor {
-	return &SimulatedProcessor{}
+	return &SimulatedProcessor{captures: make(map[string]captureCacheEntry), refunds: make(map[string]refundCacheEntry)}
 }
 
 func (s *SimulatedProcessor) next(prefix string) string {
@@ -114,8 +143,53 @@ func (s *SimulatedProcessor) Capture(ctx context.Context, req CaptureRequest) (C
 	if req.AuthorizationID == "" {
 		return CaptureResult{}, errors.New("authorization_id is required")
 	}
-	return CaptureResult{
-		CaptureID:          s.next("cap"),
+	key := req.IdempotencyKey
+	if key == "" {
+		key = req.PaymentIntentID + "/capture"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.captures[key]; ok {
+		if existing.request.PaymentIntentID != req.PaymentIntentID ||
+			existing.request.AuthorizationID != req.AuthorizationID ||
+			existing.request.Amount != req.Amount || existing.request.Currency != req.Currency {
+			return CaptureResult{}, errors.New("capture idempotency key was reused with different parameters")
+		}
+		return existing.result, nil
+	}
+	result := CaptureResult{
+		CaptureID:          s.next("pcap"),
 		ProcessorReference: s.next("proc"),
-	}, nil
+	}
+	s.captures[key] = captureCacheEntry{request: req, result: result}
+	return result, nil
+}
+
+// Refund is deterministic and idempotent for a refund operation key. A real
+// processor adapter would pass this key to its upstream API.
+func (s *SimulatedProcessor) Refund(ctx context.Context, req RefundRequest) (RefundResult, error) {
+	if err := ctx.Err(); err != nil {
+		return RefundResult{}, err
+	}
+	if req.Amount <= 0 || req.RefundID == "" || req.CaptureID == "" {
+		return RefundResult{}, errors.New("refund ID, capture ID, and positive amount are required")
+	}
+	key := req.IdempotencyKey
+	if key == "" {
+		key = req.RefundID
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.refunds[key]; ok {
+		if existing.request.RefundID != req.RefundID ||
+			existing.request.PaymentIntentID != req.PaymentIntentID ||
+			existing.request.CaptureID != req.CaptureID ||
+			existing.request.Amount != req.Amount || existing.request.Currency != req.Currency {
+			return RefundResult{}, errors.New("refund idempotency key was reused with different parameters")
+		}
+		return existing.result, nil
+	}
+	result := RefundResult{ProcessorReference: s.next("pref")}
+	s.refunds[key] = refundCacheEntry{request: req, result: result}
+	return result, nil
 }

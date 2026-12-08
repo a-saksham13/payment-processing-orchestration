@@ -37,18 +37,36 @@ type WebhookApplication interface {
 	ReplayDelivery(id string) error
 }
 
+type FinancialApplication interface {
+	CreateRefund(ctx context.Context, paymentIntentID string, amount int64, reason string) (domain.Refund, error)
+	GetCapture(paymentIntentID string) (domain.Capture, error)
+	GetRefund(id string) (domain.Refund, error)
+	ListRefunds(paymentIntentID string, limit int) ([]domain.Refund, error)
+	GetBalance(merchantID, currency string) (domain.Balance, error)
+	ListLedgerEntries(merchantID, currency string, limit int) ([]domain.LedgerJournalEntry, error)
+	CreateSettlementBatch(merchantID, currency string) (domain.SettlementBatch, error)
+	GetSettlementBatch(id string) (domain.SettlementBatch, error)
+	CreatePayout(merchantID, currency string, amount int64, destination string) (domain.Payout, error)
+	GetPayout(id string) (domain.Payout, error)
+	MarkPayoutPaid(id string) (domain.Payout, error)
+}
+
 type Handler struct {
 	app         PaymentApplication
 	webhooks    WebhookApplication
+	financial   FinancialApplication
 	idempotency store.IdempotencyRepository
 	logger      *slog.Logger
 }
 
-func NewHandler(app PaymentApplication, webhooks WebhookApplication, idempotency store.IdempotencyRepository, logger *slog.Logger) http.Handler {
+func NewHandler(app PaymentApplication, webhooks WebhookApplication, idempotency store.IdempotencyRepository, logger *slog.Logger, financial ...FinancialApplication) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	h := &Handler{app: app, webhooks: webhooks, idempotency: idempotency, logger: logger}
+	if len(financial) > 0 {
+		h.financial = financial[0]
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.health)
 	mux.HandleFunc("POST /v1/payment_methods", h.createPaymentMethod)
@@ -69,6 +87,19 @@ func NewHandler(app PaymentApplication, webhooks WebhookApplication, idempotency
 	mux.HandleFunc("GET /v1/webhook_deliveries/{id}", h.getWebhookDelivery)
 	mux.HandleFunc("GET /v1/webhook_deliveries/{id}/attempts", h.listWebhookDeliveryAttempts)
 	mux.HandleFunc("POST /v1/webhook_deliveries/{id}/replay", h.replayWebhookDelivery)
+	if h.financial != nil {
+		mux.HandleFunc("POST /v1/refunds", h.createRefund)
+		mux.HandleFunc("GET /v1/payment_intents/{id}/capture", h.getCapture)
+		mux.HandleFunc("GET /v1/refunds/{id}", h.getRefund)
+		mux.HandleFunc("GET /v1/payment_intents/{id}/refunds", h.listRefunds)
+		mux.HandleFunc("GET /v1/balance", h.getBalance)
+		mux.HandleFunc("GET /v1/ledger/journals", h.listLedgerEntries)
+		mux.HandleFunc("POST /v1/settlement_batches", h.createSettlementBatch)
+		mux.HandleFunc("GET /v1/settlement_batches/{id}", h.getSettlementBatch)
+		mux.HandleFunc("POST /v1/payouts", h.createPayout)
+		mux.HandleFunc("GET /v1/payouts/{id}", h.getPayout)
+		mux.HandleFunc("POST /v1/payouts/{id}/mark_paid", h.markPayoutPaid)
+	}
 	return h.withMiddleware(idempotencyMiddleware{store: h.idempotency}.wrap(mux))
 }
 
@@ -330,6 +361,150 @@ func (h *Handler) replayWebhookDelivery(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"data": delivery})
+}
+
+type createRefundRequest struct {
+	PaymentIntentID string `json:"payment_intent_id"`
+	Amount          int64  `json:"amount"`
+	Reason          string `json:"reason"`
+}
+
+func (h *Handler) createRefund(w http.ResponseWriter, r *http.Request) {
+	var req createRefundRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.PaymentIntentID) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request", "payment_intent_id is required")
+		return
+	}
+	refund, err := h.financial.CreateRefund(r.Context(), req.PaymentIntentID, req.Amount, req.Reason)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	if refund.Status == domain.RefundPending {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, refund)
+}
+
+func (h *Handler) getCapture(w http.ResponseWriter, r *http.Request) {
+	capture, err := h.financial.GetCapture(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, capture)
+}
+
+func (h *Handler) getRefund(w http.ResponseWriter, r *http.Request) {
+	refund, err := h.financial.GetRefund(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, refund)
+}
+
+func (h *Handler) listRefunds(w http.ResponseWriter, r *http.Request) {
+	refunds, err := h.financial.ListRefunds(r.PathValue("id"), 100)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": refunds})
+}
+
+func (h *Handler) getBalance(w http.ResponseWriter, r *http.Request) {
+	balance, err := h.financial.GetBalance(r.URL.Query().Get("merchant_id"), r.URL.Query().Get("currency"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, balance)
+}
+
+func (h *Handler) listLedgerEntries(w http.ResponseWriter, r *http.Request) {
+	entries, err := h.financial.ListLedgerEntries(r.URL.Query().Get("merchant_id"), r.URL.Query().Get("currency"), 100)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": entries})
+}
+
+type createSettlementBatchRequest struct {
+	MerchantID string `json:"merchant_id"`
+	Currency   string `json:"currency"`
+}
+
+func (h *Handler) createSettlementBatch(w http.ResponseWriter, r *http.Request) {
+	var req createSettlementBatchRequest
+	if err := decodeEmptyOrJSONInto(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	batch, err := h.financial.CreateSettlementBatch(req.MerchantID, req.Currency)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, batch)
+}
+
+func (h *Handler) getSettlementBatch(w http.ResponseWriter, r *http.Request) {
+	batch, err := h.financial.GetSettlementBatch(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, batch)
+}
+
+type createPayoutRequest struct {
+	MerchantID  string `json:"merchant_id"`
+	Currency    string `json:"currency"`
+	Amount      int64  `json:"amount"`
+	Destination string `json:"destination"`
+}
+
+func (h *Handler) createPayout(w http.ResponseWriter, r *http.Request) {
+	var req createPayoutRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	payout, err := h.financial.CreatePayout(req.MerchantID, req.Currency, req.Amount, req.Destination)
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, payout)
+}
+
+func (h *Handler) getPayout(w http.ResponseWriter, r *http.Request) {
+	payout, err := h.financial.GetPayout(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, payout)
+}
+
+func (h *Handler) markPayoutPaid(w http.ResponseWriter, r *http.Request) {
+	if err := decodeEmptyOrJSON(w, r); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
+		return
+	}
+	payout, err := h.financial.MarkPayoutPaid(r.PathValue("id"))
+	if err != nil {
+		h.writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, payout)
 }
 
 func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {

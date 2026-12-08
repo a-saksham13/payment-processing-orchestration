@@ -39,3 +39,53 @@ GET http://localhost:8080/v1/payment_intents/pi_REPLACE
 
 ### List attempts
 GET http://localhost:8080/v1/payment_intents/pi_REPLACE/attempts
+
+### Retrieve the successful capture record (gross, fee, net, settlement batch)
+GET http://localhost:8080/v1/payment_intents/pi_REPLACE/capture
+
+### Create a partial refund (amount is in minor currency units)
+POST http://localhost:8080/v1/refunds
+Content-Type: application/json
+Idempotency-Key: order-123-refund-1
+
+{
+  "payment_intent_id": "pi_REPLACE",
+  "amount": 10000,
+  "reason": "requested_by_customer"
+}
+
+### Retrieve refund
+GET http://localhost:8080/v1/refunds/re_REPLACE
+
+### View merchant balance
+GET http://localhost:8080/v1/balance?currency=INR
+
+### Inspect ledger journals
+GET http://localhost:8080/v1/ledger/journals?currency=INR
+
+### Settle the merchant's current pending balance
+POST http://localhost:8080/v1/settlement_batches
+Content-Type: application/json
+Idempotency-Key: settlement-INR-1
+
+{
+  "currency": "INR"
+}
+
+### Create a payout from available balance
+POST http://localhost:8080/v1/payouts
+Content-Type: application/json
+Idempotency-Key: payout-INR-1
+
+{
+  "currency": "INR",
+  "amount": 10000,
+  "destination": "bank_demo"
+}
+
+### Mark the simulated payout as paid
+POST http://localhost:8080/v1/payouts/po_REPLACE/mark_paid
+Content-Type: application/json
+Idempotency-Key: payout-INR-1-mark-paid
+
+{}

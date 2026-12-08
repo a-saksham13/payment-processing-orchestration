@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -54,12 +55,14 @@ func main() {
 	}
 
 	paymentProcessor := processor.NewSimulatedProcessor()
-	paymentService := service.NewPaymentService(repository, paymentProcessor)
+	processingFeeBPS := parseFeeBPS(os.Getenv("PROCESSING_FEE_BPS"), logger)
+	paymentService := service.NewPaymentService(repository, paymentProcessor, processingFeeBPS)
 	webhookService := service.NewWebhookService(repository)
+	financialService := service.NewFinancialService(repository, paymentProcessor)
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(host, port),
-		Handler:           httpapi.NewHandler(paymentService, webhookService, idempotency, logger),
+		Handler:           httpapi.NewHandler(paymentService, webhookService, idempotency, logger, financialService),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -100,7 +103,7 @@ func main() {
 		}
 	}()
 
-	logger.Info("PayRail API starting", "address", net.JoinHostPort(host, port), "storage", storageMode, "processor", "simulated")
+	logger.Info("PayRail API starting", "address", net.JoinHostPort(host, port), "storage", storageMode, "processor", "simulated", "processing_fee_bps", processingFeeBPS)
 	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error("server stopped unexpectedly", "error", err)
 		stop()
@@ -122,4 +125,16 @@ func newLogger(level string) *slog.Logger {
 		logLevel = slog.LevelInfo
 	}
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+}
+
+func parseFeeBPS(raw string, logger *slog.Logger) int64 {
+	if strings.TrimSpace(raw) == "" {
+		return 290
+	}
+	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || value < 0 || value > 10000 {
+		logger.Warn("invalid PROCESSING_FEE_BPS; using illustrative default of 290", "value", raw)
+		return 290
+	}
+	return value
 }

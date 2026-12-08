@@ -15,6 +15,7 @@ var ErrConflict = errors.New("resource already exists")
 type Repository interface {
 	OutboxRepository
 	WebhookRepository
+	FinancialRepository
 	CreatePaymentIntent(domain.PaymentIntent) error
 	CreatePaymentIntentWithEvent(domain.PaymentIntent, domain.OutboxEvent) error
 	GetPaymentIntent(id string) (domain.PaymentIntent, error)
@@ -43,6 +44,14 @@ type MemoryRepository struct {
 	webhookDeliveries    map[string]domain.WebhookDelivery
 	webhookDeliveryOrder []string
 	webhookAttempts      map[string][]domain.WebhookDeliveryAttempt
+	captures             map[string]domain.Capture
+	capturesByIntent     map[string]string
+	refunds              map[string]domain.Refund
+	refundsByIntent      map[string][]string
+	ledgerJournals       map[string]domain.LedgerJournalEntry
+	ledgerJournalOrder   []string
+	settlementBatches    map[string]domain.SettlementBatch
+	payouts              map[string]domain.Payout
 }
 
 type idempotencyRecord struct {
@@ -64,6 +73,13 @@ func NewMemoryRepository() *MemoryRepository {
 		webhookEndpoints:  make(map[string]domain.WebhookEndpoint),
 		webhookDeliveries: make(map[string]domain.WebhookDelivery),
 		webhookAttempts:   make(map[string][]domain.WebhookDeliveryAttempt),
+		captures:          make(map[string]domain.Capture),
+		capturesByIntent:  make(map[string]string),
+		refunds:           make(map[string]domain.Refund),
+		refundsByIntent:   make(map[string][]string),
+		ledgerJournals:    make(map[string]domain.LedgerJournalEntry),
+		settlementBatches: make(map[string]domain.SettlementBatch),
+		payouts:           make(map[string]domain.Payout),
 	}
 }
 

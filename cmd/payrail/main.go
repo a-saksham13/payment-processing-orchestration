@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/example/payrail/internal/httpapi"
+	"github.com/example/payrail/internal/observability"
 	"github.com/example/payrail/internal/processor"
 	"github.com/example/payrail/internal/service"
 	"github.com/example/payrail/internal/store"
@@ -59,10 +60,26 @@ func main() {
 	paymentService := service.NewPaymentService(repository, paymentProcessor, processingFeeBPS)
 	webhookService := service.NewWebhookService(repository)
 	financialService := service.NewFinancialService(repository, paymentProcessor)
+	reconciliationService := service.NewReconciliationService(repository, paymentService, financialService)
+	metrics := observability.NewMetrics()
+
+	apiHandler := httpapi.NewHandler(paymentService, webhookService, idempotency, logger, financialService)
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/metrics", metrics.Handler())
+	rootMux.Handle("/", observability.InstrumentHTTP(metrics, apiHandler))
+	debugFaultsEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("PAYRAIL_ENABLE_FAULT_INJECTION")), "true")
+	if debugFaultsEnabled {
+		if !isLoopbackHost(host) {
+			logger.Error("fault injection can only be enabled when HOST is loopback", "host", host)
+			os.Exit(1)
+		}
+		rootMux.Handle("POST /debug/faults", httpapi.NewFaultInjectionHandler(paymentProcessor, metrics))
+		logger.Warn("local processor fault injection is enabled")
+	}
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(host, port),
-		Handler:           httpapi.NewHandler(paymentService, webhookService, idempotency, logger, financialService),
+		Handler:           rootMux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -83,6 +100,7 @@ func main() {
 	workerConfig.RequestTimeout = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_REQUEST_TIMEOUT"), workerConfig.RequestTimeout)
 	workerConfig.BaseRetryDelay = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_BASE_RETRY_DELAY"), workerConfig.BaseRetryDelay)
 	workerConfig.MaxRetryDelay = worker.ParsePositiveDuration(os.Getenv("WEBHOOK_MAX_RETRY_DELAY"), workerConfig.MaxRetryDelay)
+	workerConfig.Metrics = metrics
 	webhookRunner, err := worker.NewWebhookRunner(repository, repository, workerConfig, logger)
 	if err != nil {
 		logger.Error("invalid webhook worker configuration", "error", err)
@@ -92,6 +110,20 @@ func main() {
 	go func() {
 		defer close(workerDone)
 		webhookRunner.Run(ctx)
+	}()
+
+	reconciliationConfig := worker.DefaultReconciliationConfig()
+	reconciliationConfig.PollInterval = worker.ParsePositiveDuration(os.Getenv("RECONCILIATION_POLL_INTERVAL"), reconciliationConfig.PollInterval)
+	reconciliationConfig.BatchSize = worker.ParsePositiveInt(os.Getenv("RECONCILIATION_BATCH_SIZE"), reconciliationConfig.BatchSize)
+	reconciliationRunner, err := worker.NewReconciliationRunner(reconciliationService, reconciliationConfig, logger, metrics)
+	if err != nil {
+		logger.Error("invalid reconciliation worker configuration", "error", err)
+		os.Exit(1)
+	}
+	reconciliationDone := make(chan struct{})
+	go func() {
+		defer close(reconciliationDone)
+		reconciliationRunner.Run(ctx)
 	}()
 
 	go func() {
@@ -109,7 +141,16 @@ func main() {
 		stop()
 	}
 	<-workerDone
+	<-reconciliationDone
 	logger.Info("PayRail API stopped")
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsLoopback()
 }
 
 func newLogger(level string) *slog.Logger {

@@ -89,6 +89,63 @@ func (s *FinancialService) CreateRefund(ctx context.Context, paymentIntentID str
 		return refund, nil
 	}
 
+	if err := s.completeRefund(refund, processorResult); err != nil {
+		// The external processor may already have completed. The pending local
+		// record is intentionally retained for a future reconciliation pass.
+		return refund, Internal("processor refund may have completed, but PayRail could not finalize its local records")
+	}
+	return s.repo.GetRefund(refund.ID)
+}
+
+// ReconcilePendingRefund asks the processor for the authoritative result of a
+// refund whose original API call had an ambiguous outcome.
+func (s *FinancialService) ReconcilePendingRefund(ctx context.Context, refundID string) (bool, error) {
+	refund, err := s.repo.GetRefund(refundID)
+	if err != nil {
+		return false, MapStoreError(err, "refund")
+	}
+	if refund.Status != domain.RefundPending {
+		return false, nil
+	}
+	lookup, err := s.processor.LookupRefund(ctx, refund.ID)
+	if err != nil {
+		return false, Internal("could not look up processor refund")
+	}
+	var processorResult processor.RefundResult
+	if lookup.Found {
+		if lookup.Request.RefundID != refund.ID || lookup.Request.PaymentIntentID != refund.PaymentIntentID ||
+			lookup.Request.Amount != refund.Amount || lookup.Request.Currency != refund.Currency {
+			return false, Conflict("processor refund lookup does not match the local refund")
+		}
+		processorResult = lookup.Result
+	} else {
+		// The local reservation may have committed just before PayRail crashed,
+		// without the refund request ever reaching the processor. Recover the
+		// processor's capture reference from our Capture record, then re-submit
+		// the refund with the stable Refund ID as its processor idempotency key.
+		capture, captureErr := s.repo.GetCaptureByPaymentIntent(refund.PaymentIntentID)
+		if captureErr != nil || capture.ID != refund.CaptureID {
+			return false, Internal("could not load the capture for pending refund")
+		}
+		processorResult, err = s.processor.Refund(ctx, processor.RefundRequest{
+			IdempotencyKey:  refund.ID,
+			RefundID:        refund.ID,
+			PaymentIntentID: refund.PaymentIntentID,
+			CaptureID:       capture.ProcessorCaptureID,
+			Amount:          refund.Amount,
+			Currency:        refund.Currency,
+		})
+		if err != nil {
+			return false, Internal("refund retry outcome remains unknown")
+		}
+	}
+	if err := s.completeRefund(refund, processorResult); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *FinancialService) completeRefund(refund domain.Refund, processorResult processor.RefundResult) error {
 	completedAt := s.now().UTC()
 	completionJournal := domain.LedgerJournalEntry{
 		ID: newID("je"), MerchantID: refund.MerchantID,
@@ -105,12 +162,7 @@ func (s *FinancialService) CreateRefund(ctx context.Context, paymentIntentID str
 	updatedRefund.ProcessorReference = processorResult.ProcessorReference
 	updatedRefund.UpdatedAt = completedAt
 	updatedEvent := s.newFinancialEvent("refund.updated", refund.ID, updatedRefund, completedAt)
-	if err := s.repo.CompleteRefund(refund.ID, processorResult.ProcessorReference, completionJournal, updatedEvent, completedAt); err != nil {
-		// The external processor may already have completed. The pending local
-		// record is intentionally retained for a future reconciliation pass.
-		return refund, Internal("processor refund may have completed, but PayRail could not finalize its local records")
-	}
-	return updatedRefund, nil
+	return s.repo.CompleteRefund(refund.ID, processorResult.ProcessorReference, completionJournal, updatedEvent, completedAt)
 }
 
 func refundReservationLines(refund domain.Refund) []domain.LedgerLine {

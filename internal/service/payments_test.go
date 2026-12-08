@@ -224,7 +224,9 @@ func TestPaymentLifecycleWritesOutboxEvents(t *testing.T) {
 	}
 	want := []string{
 		"payment_intent.created",
+		"payment_intent.processing",
 		"payment_intent.amount_capturable_updated",
+		"payment_intent.processing",
 		"payment_intent.succeeded",
 	}
 	if len(events) != len(want) {
@@ -248,10 +250,10 @@ func TestPaymentLifecycleWritesOutboxEvents(t *testing.T) {
 			} `json:"object"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(events[2].Payload, &envelope); err != nil {
+	if err := json.Unmarshal(events[4].Payload, &envelope); err != nil {
 		t.Fatalf("could not decode succeeded event: %v", err)
 	}
-	if envelope.ID != events[2].ID || envelope.Type != "payment_intent.succeeded" ||
+	if envelope.ID != events[4].ID || envelope.Type != "payment_intent.succeeded" ||
 		envelope.Data.Object.Status != domain.StatusSucceeded || envelope.Data.Object.AmountReceived != 42000 {
 		t.Fatalf("succeeded event did not contain the final PaymentIntent snapshot: %#v", envelope)
 	}
@@ -268,8 +270,14 @@ func TestDeclinedPaymentEmitsFailureEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 || events[1].Type != "payment_intent.payment_failed" {
-		t.Fatalf("unexpected failure events: %#v", events)
+	want := []string{"payment_intent.created", "payment_intent.processing", "payment_intent.payment_failed"}
+	if len(events) != len(want) {
+		t.Fatalf("got %d events, want %d", len(events), len(want))
+	}
+	for i := range want {
+		if events[i].Type != want[i] {
+			t.Errorf("event %d = %q, want %q", i, events[i].Type, want[i])
+		}
 	}
 }
 

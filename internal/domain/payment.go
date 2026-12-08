@@ -69,28 +69,29 @@ type NextAction struct {
 }
 
 type PaymentIntent struct {
-	ID                  string              `json:"id"`
-	Object              string              `json:"object"`
-	CustomerID          string              `json:"customer_id"`
-	MerchantID          string              `json:"merchant_id"`
-	PaymentMethodID     string              `json:"payment_method_id,omitempty"`
-	Amount              int64               `json:"amount"`
-	Currency            string              `json:"currency"`
-	Status              PaymentIntentStatus `json:"status"`
-	CaptureMethod       CaptureMethod       `json:"capture_method"`
-	ConfirmationMethod  ConfirmationMethod  `json:"confirmation_method"`
-	AmountCapturable    int64               `json:"amount_capturable"`
-	AmountReceived      int64               `json:"amount_received"`
-	AmountRefunded      int64               `json:"amount_refunded"`
-	AmountRefundPending int64               `json:"amount_refund_pending"`
-	LastPaymentError    *PaymentError       `json:"last_payment_error,omitempty"`
-	NextAction          *NextAction         `json:"next_action,omitempty"`
-	AuthorizationID     string              `json:"authorization_id,omitempty"`
-	CreatedAt           time.Time           `json:"created_at"`
-	UpdatedAt           time.Time           `json:"updated_at"`
-	CanceledAt          *time.Time          `json:"canceled_at,omitempty"`
-	AuthenticationDone  bool                `json:"-"`
-	ActiveAttemptID     string              `json:"-"`
+	ID                   string              `json:"id"`
+	Object               string              `json:"object"`
+	CustomerID           string              `json:"customer_id"`
+	MerchantID           string              `json:"merchant_id"`
+	PaymentMethodID      string              `json:"payment_method_id,omitempty"`
+	Amount               int64               `json:"amount"`
+	Currency             string              `json:"currency"`
+	Status               PaymentIntentStatus `json:"status"`
+	CaptureMethod        CaptureMethod       `json:"capture_method"`
+	ConfirmationMethod   ConfirmationMethod  `json:"confirmation_method"`
+	AmountCapturable     int64               `json:"amount_capturable"`
+	PendingCaptureAmount int64               `json:"-"`
+	AmountReceived       int64               `json:"amount_received"`
+	AmountRefunded       int64               `json:"amount_refunded"`
+	AmountRefundPending  int64               `json:"amount_refund_pending"`
+	LastPaymentError     *PaymentError       `json:"last_payment_error,omitempty"`
+	NextAction           *NextAction         `json:"next_action,omitempty"`
+	AuthorizationID      string              `json:"authorization_id,omitempty"`
+	CreatedAt            time.Time           `json:"created_at"`
+	UpdatedAt            time.Time           `json:"updated_at"`
+	CanceledAt           *time.Time          `json:"canceled_at,omitempty"`
+	AuthenticationDone   bool                `json:"-"`
+	ActiveAttemptID      string              `json:"-"`
 }
 
 type PaymentMethod struct {

@@ -84,6 +84,28 @@ func scanCapture(row rowScanner) (domain.Capture, error) {
 	return capture, err
 }
 
+func (r *PostgresRepository) ListPendingRefunds(limit int) ([]domain.Refund, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := r.db.Query(`SELECT `+refundColumns+` FROM refunds
+		WHERE status=$1 ORDER BY created_at ASC, id ASC LIMIT $2`,
+		string(domain.RefundPending), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]domain.Refund, 0)
+	for rows.Next() {
+		refund, scanErr := scanRefund(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		result = append(result, refund)
+	}
+	return result, rows.Err()
+}
+
 func (r *PostgresRepository) GetCaptureByPaymentIntent(paymentIntentID string) (domain.Capture, error) {
 	capture, err := scanCapture(r.db.QueryRow(`SELECT `+captureColumns+` FROM captures WHERE payment_intent_id=$1`, paymentIntentID))
 	return capture, mapSQLError(err)

@@ -20,6 +20,7 @@ const (
 )
 
 type AuthorizationRequest struct {
+	IdempotencyKey  string
 	PaymentIntentID string
 	PaymentMethod   domain.PaymentMethod
 	Amount          int64
@@ -61,14 +62,39 @@ type RefundResult struct {
 	ProcessorReference string
 }
 
+// Lookup types distinguish an operation that is not known to the processor
+// from one that completed but whose original response was lost.
+type AuthorizationLookup struct {
+	Found  bool
+	Result AuthorizationResult
+}
+
+type CaptureLookup struct {
+	Found   bool
+	Request CaptureRequest
+	Result  CaptureResult
+}
+
+type RefundLookup struct {
+	Found   bool
+	Request RefundRequest
+	Result  RefundResult
+}
+
 type PaymentProcessor interface {
 	Authorize(ctx context.Context, req AuthorizationRequest) (AuthorizationResult, error)
 	Capture(ctx context.Context, req CaptureRequest) (CaptureResult, error)
 	Refund(ctx context.Context, req RefundRequest) (RefundResult, error)
+	LookupAuthorization(ctx context.Context, idempotencyKey string) (AuthorizationLookup, error)
+	LookupCapture(ctx context.Context, idempotencyKey string) (CaptureLookup, error)
+	LookupRefund(ctx context.Context, idempotencyKey string) (RefundLookup, error)
 }
 
-// SimulatedProcessor provides deterministic outcomes for local learning and tests.
-// It never handles real card data or contacts a banking network.
+type authorizationCacheEntry struct {
+	request AuthorizationRequest
+	result  AuthorizationResult
+}
+
 type captureCacheEntry struct {
 	request CaptureRequest
 	result  CaptureResult
@@ -79,94 +105,164 @@ type refundCacheEntry struct {
 	result  RefundResult
 }
 
+// SimulatedProcessor provides deterministic outcomes for local learning and tests.
+// It retains processor-side operation records so reconciliation can discover
+// successful operations whose HTTP response was deliberately lost.
 type SimulatedProcessor struct {
-	sequence atomic.Uint64
-	mu       sync.Mutex
-	captures map[string]captureCacheEntry
-	refunds  map[string]refundCacheEntry
+	sequence            atomic.Uint64
+	mu                  sync.Mutex
+	authorizations      map[string]authorizationCacheEntry
+	captures            map[string]captureCacheEntry
+	refunds             map[string]refundCacheEntry
+	postSuccessFailures map[string]int
 }
 
 func NewSimulatedProcessor() *SimulatedProcessor {
-	return &SimulatedProcessor{captures: make(map[string]captureCacheEntry), refunds: make(map[string]refundCacheEntry)}
+	return &SimulatedProcessor{
+		authorizations:      make(map[string]authorizationCacheEntry),
+		captures:            make(map[string]captureCacheEntry),
+		refunds:             make(map[string]refundCacheEntry),
+		postSuccessFailures: make(map[string]int),
+	}
 }
 
 func (s *SimulatedProcessor) next(prefix string) string {
 	return fmt.Sprintf("%s_%06d", prefix, s.sequence.Add(1))
 }
 
+// InjectPostSuccessFailure makes the next count successful operations of the
+// named kind lose their response after the processor has stored the result.
+// This is a controlled fault-injection hook for local reliability exercises.
+func (s *SimulatedProcessor) InjectPostSuccessFailure(operation string, count int) error {
+	if count <= 0 {
+		return errors.New("failure count must be positive")
+	}
+	switch operation {
+	case "authorize", "capture", "refund":
+	default:
+		return errors.New("operation must be authorize, capture, or refund")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.postSuccessFailures[operation] += count
+	return nil
+}
+
+func (s *SimulatedProcessor) consumePostSuccessFailureLocked(operation string) bool {
+	if s.postSuccessFailures[operation] <= 0 {
+		return false
+	}
+	s.postSuccessFailures[operation]--
+	return true
+}
+
+func authorizationKey(req AuthorizationRequest) string {
+	if req.IdempotencyKey != "" {
+		return req.IdempotencyKey
+	}
+	return req.PaymentIntentID + "/authorize"
+}
+
+func captureKey(req CaptureRequest) string {
+	if req.IdempotencyKey != "" {
+		return req.IdempotencyKey
+	}
+	return req.PaymentIntentID + "/capture"
+}
+
+func refundKey(req RefundRequest) string {
+	if req.IdempotencyKey != "" {
+		return req.IdempotencyKey
+	}
+	return req.RefundID
+}
+
+func sameAuthorizationRequest(a, b AuthorizationRequest) bool {
+	return a.PaymentIntentID == b.PaymentIntentID && a.PaymentMethod.ID == b.PaymentMethod.ID &&
+		a.Amount == b.Amount && a.Currency == b.Currency && a.Authenticated == b.Authenticated
+}
+
+func sameCaptureRequest(a, b CaptureRequest) bool {
+	return a.PaymentIntentID == b.PaymentIntentID && a.AuthorizationID == b.AuthorizationID &&
+		a.Amount == b.Amount && a.Currency == b.Currency
+}
+
+func sameRefundRequest(a, b RefundRequest) bool {
+	return a.RefundID == b.RefundID && a.PaymentIntentID == b.PaymentIntentID &&
+		a.CaptureID == b.CaptureID && a.Amount == b.Amount && a.Currency == b.Currency
+}
+
 func (s *SimulatedProcessor) Authorize(ctx context.Context, req AuthorizationRequest) (AuthorizationResult, error) {
 	if err := ctx.Err(); err != nil {
 		return AuthorizationResult{}, err
 	}
+	if req.PaymentIntentID == "" || req.PaymentMethod.ID == "" || req.Amount <= 0 {
+		return AuthorizationResult{}, errors.New("payment intent, payment method, and positive amount are required")
+	}
+	key := authorizationKey(req)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existing, ok := s.authorizations[key]; ok {
+		if !sameAuthorizationRequest(existing.request, req) {
+			return AuthorizationResult{}, errors.New("authorization idempotency key was reused with different parameters")
+		}
+		return existing.result, nil
+	}
 
+	result := AuthorizationResult{}
 	switch req.PaymentMethod.TestScenario {
 	case domain.ScenarioSuccess:
-		return AuthorizationResult{
-			Outcome:            OutcomeAuthorized,
-			AuthorizationID:    s.next("auth"),
-			ProcessorReference: s.next("proc"),
-		}, nil
+		result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: s.next("auth"), ProcessorReference: s.next("proc")}
 	case domain.ScenarioDecline:
-		return AuthorizationResult{
-			Outcome:        OutcomeDeclined,
-			FailureCode:    "card_declined",
-			FailureMessage: "The simulated issuer declined this payment method.",
-		}, nil
+		result = AuthorizationResult{Outcome: OutcomeDeclined, FailureCode: "card_declined", FailureMessage: "The simulated issuer declined this payment method."}
 	case domain.ScenarioRequiresAction:
 		if !req.Authenticated {
-			return AuthorizationResult{Outcome: OutcomeRequiresAction}, nil
+			result = AuthorizationResult{Outcome: OutcomeRequiresAction}
+		} else {
+			result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: s.next("auth"), ProcessorReference: s.next("proc")}
 		}
-		return AuthorizationResult{
-			Outcome:            OutcomeAuthorized,
-			AuthorizationID:    s.next("auth"),
-			ProcessorReference: s.next("proc"),
-		}, nil
 	case domain.ScenarioAmbiguous:
-		// The simulated processor accepted the request but the caller cannot
-		// establish the outcome. The service must not label this a decline.
-		return AuthorizationResult{
-			Outcome:            OutcomeUnknown,
-			ProcessorReference: s.next("proc_unknown"),
-		}, nil
+		// The processor accepted the authorization. Only the response is
+		// ambiguous, so lookup can later recover this authoritative result.
+		result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: s.next("auth"), ProcessorReference: s.next("proc")}
 	default:
 		return AuthorizationResult{}, errors.New("unsupported simulated payment scenario")
 	}
+	s.authorizations[key] = authorizationCacheEntry{request: req, result: result}
+
+	if result.Outcome == OutcomeAuthorized && s.consumePostSuccessFailureLocked("authorize") {
+		return AuthorizationResult{Outcome: OutcomeUnknown, ProcessorReference: result.ProcessorReference}, errors.New("simulated authorization response lost after processor success")
+	}
+	if req.PaymentMethod.TestScenario == domain.ScenarioAmbiguous && result.Outcome == OutcomeAuthorized {
+		return AuthorizationResult{Outcome: OutcomeUnknown, ProcessorReference: result.ProcessorReference}, nil
+	}
+	return result, nil
 }
 
 func (s *SimulatedProcessor) Capture(ctx context.Context, req CaptureRequest) (CaptureResult, error) {
 	if err := ctx.Err(); err != nil {
 		return CaptureResult{}, err
 	}
-	if req.Amount <= 0 {
-		return CaptureResult{}, errors.New("capture amount must be positive")
+	if req.Amount <= 0 || req.AuthorizationID == "" || req.PaymentIntentID == "" {
+		return CaptureResult{}, errors.New("payment intent, authorization ID, and positive amount are required")
 	}
-	if req.AuthorizationID == "" {
-		return CaptureResult{}, errors.New("authorization_id is required")
-	}
-	key := req.IdempotencyKey
-	if key == "" {
-		key = req.PaymentIntentID + "/capture"
-	}
+	key := captureKey(req)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.captures[key]; ok {
-		if existing.request.PaymentIntentID != req.PaymentIntentID ||
-			existing.request.AuthorizationID != req.AuthorizationID ||
-			existing.request.Amount != req.Amount || existing.request.Currency != req.Currency {
+		if !sameCaptureRequest(existing.request, req) {
 			return CaptureResult{}, errors.New("capture idempotency key was reused with different parameters")
 		}
 		return existing.result, nil
 	}
-	result := CaptureResult{
-		CaptureID:          s.next("pcap"),
-		ProcessorReference: s.next("proc"),
-	}
+	result := CaptureResult{CaptureID: s.next("pcap"), ProcessorReference: s.next("proc")}
 	s.captures[key] = captureCacheEntry{request: req, result: result}
+	if s.consumePostSuccessFailureLocked("capture") {
+		return result, errors.New("simulated capture response lost after processor success")
+	}
 	return result, nil
 }
 
-// Refund is deterministic and idempotent for a refund operation key. A real
-// processor adapter would pass this key to its upstream API.
 func (s *SimulatedProcessor) Refund(ctx context.Context, req RefundRequest) (RefundResult, error) {
 	if err := ctx.Err(); err != nil {
 		return RefundResult{}, err
@@ -174,22 +270,49 @@ func (s *SimulatedProcessor) Refund(ctx context.Context, req RefundRequest) (Ref
 	if req.Amount <= 0 || req.RefundID == "" || req.CaptureID == "" {
 		return RefundResult{}, errors.New("refund ID, capture ID, and positive amount are required")
 	}
-	key := req.IdempotencyKey
-	if key == "" {
-		key = req.RefundID
-	}
+	key := refundKey(req)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if existing, ok := s.refunds[key]; ok {
-		if existing.request.RefundID != req.RefundID ||
-			existing.request.PaymentIntentID != req.PaymentIntentID ||
-			existing.request.CaptureID != req.CaptureID ||
-			existing.request.Amount != req.Amount || existing.request.Currency != req.Currency {
+		if !sameRefundRequest(existing.request, req) {
 			return RefundResult{}, errors.New("refund idempotency key was reused with different parameters")
 		}
 		return existing.result, nil
 	}
 	result := RefundResult{ProcessorReference: s.next("pref")}
 	s.refunds[key] = refundCacheEntry{request: req, result: result}
+	if s.consumePostSuccessFailureLocked("refund") {
+		return result, errors.New("simulated refund response lost after processor success")
+	}
 	return result, nil
+}
+
+func (s *SimulatedProcessor) LookupAuthorization(ctx context.Context, key string) (AuthorizationLookup, error) {
+	if err := ctx.Err(); err != nil {
+		return AuthorizationLookup{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.authorizations[key]
+	return AuthorizationLookup{Found: ok, Result: entry.result}, nil
+}
+
+func (s *SimulatedProcessor) LookupCapture(ctx context.Context, key string) (CaptureLookup, error) {
+	if err := ctx.Err(); err != nil {
+		return CaptureLookup{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.captures[key]
+	return CaptureLookup{Found: ok, Request: entry.request, Result: entry.result}, nil
+}
+
+func (s *SimulatedProcessor) LookupRefund(ctx context.Context, key string) (RefundLookup, error) {
+	if err := ctx.Err(); err != nil {
+		return RefundLookup{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.refunds[key]
+	return RefundLookup{Found: ok, Request: entry.request, Result: entry.result}, nil
 }

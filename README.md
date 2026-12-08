@@ -1,8 +1,8 @@
 # Payment Processing & Orchestration Project
 
-A small payment-processing backend project that models a PaymentIntent-style lifecycle and the reliability concerns around it.
+A payment-processing backend project that models a PaymentIntent-style lifecycle and the reliability concerns around it.
 
-**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, double-entry financial ledger, refunds, settlement and payout simulation.
+**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, double-entry financial ledger, refunds, settlement and payout simulation, processor-operation reconciliation, controlled failure injection, and Prometheus-compatible operational metrics.
 
 ## What is implemented
 
@@ -35,16 +35,20 @@ A small payment-processing backend project that models a PaymentIntent-style lif
 - Create payout records that reserve available funds and support an explicit simulated paid transition.
 - Inspect captures, refunds, balances, ledger journals, settlement batches, and payouts through the API.
 - Validate that each journal is both balanced and posted to the exact expected accounts and amounts.
+- Reconcile ambiguous authorization, capture, and refund outcomes by looking up stable processor operation keys.
+- Inject one-shot response-loss failures after the simulated processor records successful operations.
+- Expose bounded-cardinality Prometheus text metrics for API requests, webhook delivery, worker failures, and reconciliation.
+- Run reconciliation as a separate background loop alongside webhook fan-out and delivery.
 - Validate request JSON and reject unknown fields.
 
 ## Not implemented yet
 
-- Integration with a real processor's idempotency API and durable reconciliation of ambiguous authorization, capture, and refund outcomes. The simulated capture/refund adapter caches stable operation keys in process for deterministic learning tests.
-- Replacement of the service-wide in-process payment mutation mutex with database-level multi-instance concurrency control.
+- Integration with a real processor's idempotency and lookup APIs. The simulated processor retains operation results only in process memory, so this reconciliation exercise models a lost response while the process remains alive, not recovery across a PayRail/simulator restart.
+- Replacement of the service-wide in-process payment mutation mutex with database-level multi-instance concurrency control. Repository uniqueness and processor idempotency prevent duplicate financial effects in common races, but reconciliation candidate claiming is not yet distributed-leased.
 - Authentication/authorization for merchant-facing APIs, encrypted webhook-secret storage, and comprehensive production-grade SSRF controls. This project is a local learning simulator and must not be exposed as an untrusted public service.
 - Real Stripe API integration or actual payment-method collection.
 - Disputes, chargebacks, reserves, payout failures, multicapture, and asynchronous payment methods.
-- Refund reconciliation after an ambiguous processor outcome, real bank settlement/payout integration, and production accounting controls.
+- Real bank settlement/payout integration and production accounting controls.
 
 The in-memory mode is useful for quick local learning and tests, but state disappears on restart. PostgreSQL mode is the durable path.
 
@@ -136,6 +140,37 @@ In PostgreSQL mode, the key, request fingerprint, in-progress marker, and cached
 
 **Crash-window limitation:** the middleware's business operation and its cached HTTP response are not yet committed in one database transaction. If the process crashes after the payment operation commits but before the response is cached, the idempotency record can remain `in_progress`. This blocks a duplicate execution, which is safer than running the payment twice, but it currently requires operational recovery. Processor-side idempotency and operation reconciliation remain separate work.
 
+
+## Reliability, reconciliation, metrics, and failure injection
+
+PayRail runs a reconciliation loop alongside the webhook worker. It scans bounded sets of `processing` PaymentIntents and `pending` refunds. For each candidate it queries the processor adapter using the same stable operation key used when the operation was first submitted:
+
+- Authorization: the PaymentAttempt ID.
+- Capture: `<payment_intent_id>/capture/1`.
+- Refund: the Refund ID.
+
+Before each authorization or capture request, PayRail commits a `processing` state with a stable operation key; for captures it also stores the exact requested amount. Before a refund request, it commits the refund reservation and stable Refund ID. Reconciliation first looks up the processor result. If no record exists, it re-submits the exact same operation using the same idempotency key, which safely covers a process crash after the local pre-operation commit but before the request reached the processor. If the retry remains ambiguous, PayRail leaves the operation unresolved rather than inventing a decline or success. This relies on the external processor honoring idempotency keys.
+
+The simulated processor supports one-shot post-success response loss. It stores an operation result, then returns an error as though the network response disappeared. Reconciliation can then look up the stored result. To enable the local-only fault endpoint, run with `PAYRAIL_ENABLE_FAULT_INJECTION=true` while `HOST` is a loopback address. The endpoint is:
+
+```http
+POST /debug/faults
+Content-Type: application/json
+
+{"operation":"capture","count":1}
+```
+
+Allowed operations are `authorize`, `capture`, and `refund`. The next successful operation of that kind loses its response after the simulator stores the result. Do not enable this endpoint on a network-accessible bind address.
+
+Metrics are exposed in Prometheus text format at `GET /metrics`. They include bounded route/method/status HTTP counts, webhook attempt outcomes and durations, retry/dead-letter counts, reconciliation runs and outcomes, worker errors, and scheduled fault injections. Resource IDs, raw paths, customer data, and payment amounts are deliberately excluded from labels.
+
+Configuration:
+
+- `RECONCILIATION_POLL_INTERVAL` (default `5s`)
+- `RECONCILIATION_BATCH_SIZE` (default `100`)
+- `PAYRAIL_ENABLE_FAULT_INJECTION` (default `false`, loopback-only)
+
+The simulator's operation lookup cache is process-local. In a real PSP integration, lookup/idempotency records would be held by the external processor and would survive restarts. Multi-instance reconciliation candidate leases and production alerting are future work. A `processing` PaymentIntent and `pending_capture_amount` record the operation before the processor call; migration `005_pending_capture_recovery.sql` adds the durable capture amount needed to replay an uncertain partial capture.
 
 ## Transactional outbox
 

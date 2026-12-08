@@ -1,0 +1,33 @@
+### Health
+GET http://127.0.0.1:8080/healthz
+
+### Prometheus-compatible metrics
+GET http://127.0.0.1:8080/metrics
+
+### Schedule one simulated authorization response loss
+### Start PayRail with PAYRAIL_ENABLE_FAULT_INJECTION=true and HOST=127.0.0.1.
+POST http://127.0.0.1:8080/debug/faults
+Content-Type: application/json
+
+{
+  "operation": "authorize",
+  "count": 1
+}
+
+### Schedule one simulated capture response loss
+POST http://127.0.0.1:8080/debug/faults
+Content-Type: application/json
+
+{
+  "operation": "capture",
+  "count": 1
+}
+
+### Schedule one simulated refund response loss
+POST http://127.0.0.1:8080/debug/faults
+Content-Type: application/json
+
+{
+  "operation": "refund",
+  "count": 1
+}

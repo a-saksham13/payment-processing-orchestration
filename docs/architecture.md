@@ -1,8 +1,21 @@
-# PayRail architecture: implementation 05
+# PayRail architecture
 
 ## Scope
 
-This milestone completes the learning project's core financial flow: durable capture records, a double-entry ledger, partial/full refunds, merchant balance views, settlement batches, and payout records. It builds on the PaymentIntent lifecycle and transactional webhook outbox from implementations 01-04.
+This document describes the combined architecture built across implementations 01-06: the PaymentIntent API and lifecycle, simulated processor, PostgreSQL persistence, transactional outbox, signed webhook delivery, double-entry financial ledger, refunds, settlement, payouts, and the first reliability/reconciliation layer.
+
+
+## Reliability and reconciliation
+
+A background `ReconciliationRunner` invokes `ReconciliationService.ReconcileOnce` on a configurable interval. It discovers `processing` PaymentIntents and `pending` refunds through repository scans. Before an authorization or capture call, PaymentService commits the PaymentIntent as `processing`; capture also persists the exact `PendingCaptureAmount`. Before the processor refund call, FinancialService commits the refund reservation. Reconciliation first looks up the operation using its stable key. If no record exists, it re-submits the exact operation with the same idempotency key, covering a crash after the local pre-operation commit but before the request reached the processor. If the repeated operation is still ambiguous, the local operation remains unresolved. A missing lookup result is not treated as a definitive decline.
+
+`SimulatedProcessor` now caches authorization, capture, and refund requests/results by stable operation key and exposes lookup methods. It supports controlled post-success response-loss injection for `authorize`, `capture`, and `refund`. The debug HTTP endpoint is registered only when `PAYRAIL_ENABLE_FAULT_INJECTION=true` and the server binds to a loopback host. The simulator cache is process-local, so the exercise covers a lost response while PayRail remains running, not recovery across process restart.
+
+The `/metrics` endpoint exports Prometheus text metrics. `observability.Metrics` uses bounded labels (route pattern, method, status, and finite outcome names) and excludes resource IDs, raw URL paths, customer data, and payment amounts. API instrumentation wraps the HTTP handler; webhook workers record attempts, retries, dead letters, and errors; the reconciliation runner records runs and resolved/unresolved candidates.
+
+Migration `004_reliability_indexes.sql` adds partial indexes for reconciliation candidate scans. Migration `005_pending_capture_recovery.sql` stores the exact pending capture amount so a partially captured payment can be safely retried after an interrupted operation.
+
+Current multi-instance limitation: processor idempotency and database uniqueness prevent duplicate processor operations and duplicate journal insertion in common races, but the reconciliation candidate scan itself does not yet use a distributed lease. Payment mutation serialization is still process-local. A production design would add database-backed candidate leases or row locking and optimistic/concurrent state transition checks. Repeated processor operations are only safe if the real provider honors the supplied idempotency keys.
 
 ## Financial data flow
 
@@ -114,7 +127,7 @@ A refund is reserved before calling the simulated processor. The repository tran
 
 The processor request uses the stable refund ID as its idempotency key. The simulated processor caches the result and rejects key reuse with different parameters. On success, a second repository transaction moves the reserved amount out of refund payable, updates PaymentIntent refund totals, marks the Refund succeeded, posts the completion journal, and inserts `refund.updated`.
 
-An error from the processor is treated as an unknown outcome rather than a definitive failure: the refund remains pending and its funds remain reserved. A future reconciliation feature must resolve that state. The simulator does not currently have a processor-side refund failure scenario.
+An error from the processor is treated as an unknown outcome rather than a definitive failure: the refund remains pending and its funds remain reserved. The reconciliation loop added in implementation 06 resolves the state when the simulated processor can find the refund by its stable operation key. If no authoritative processor result exists, the refund remains pending with funds reserved.
 
 ## Settlement and payout simulation
 
@@ -158,7 +171,7 @@ The capture/payment state/event, refund reservation, refund completion, settleme
 - One final capture per PaymentIntent is supported. Multicapture is not implemented.
 - Processing fees are illustrative, percentage-only, and configurable; they are not Stripe pricing.
 - Settlement is immediate and manual. Payout completion is simulated; no bank or payment processor payout API is called.
-- Refunds with ambiguous processor outcomes remain pending with funds reserved. Refund reconciliation is not implemented yet.
-- The simulated processor is idempotent for capture and refund operation keys, but the external processor adapter/reconciliation architecture is not implemented.
+- Refunds with ambiguous processor outcomes remain pending with funds reserved until the reconciliation worker finds an authoritative processor result.
+- The simulated processor is idempotent and queryable for authorization, capture, and refund operation keys. Its records are process-local and do not survive simulator restart.
 - The ledger does not yet model disputes, chargebacks, reserves, payout failures, taxes, negative-balance recovery, or bank-statement reconciliation.
 - Payment mutation serialization remains process-local; multi-instance PaymentIntent state races need database-level concurrency control in the reliability phase.

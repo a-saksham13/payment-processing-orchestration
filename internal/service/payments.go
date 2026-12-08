@@ -176,13 +176,6 @@ func (s *PaymentService) Confirm(ctx context.Context, intentID, paymentMethodID 
 	intent.PaymentMethodID = method.ID
 	intent.LastPaymentError = nil
 	intent.NextAction = nil
-	if newAttempt {
-		// Persist the attempt before calling the external processor. If the
-		// process crashes during the call, we retain a stable local attempt ID.
-		if err := s.repo.SavePaymentState(intent, &attempt, nil); err != nil {
-			return domain.PaymentIntent{}, Internal("could not persist payment attempt")
-		}
-	}
 	if method.TestScenario == domain.ScenarioRequiresAction && !intent.AuthenticationDone {
 		intent.Status = domain.StatusRequiresAction
 		intent.NextAction = &domain.NextAction{Type: "simulated_3ds", Description: "Complete the simulated card authentication to continue."}
@@ -226,9 +219,26 @@ func (s *PaymentService) CompleteAction(ctx context.Context, intentID string) (d
 }
 
 func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentIntent, attempt domain.PaymentAttempt, method domain.PaymentMethod) (domain.PaymentIntent, error) {
-	var captured *domain.Capture
-	var captureJournal *domain.LedgerJournalEntry
+	// Persist the operation as processing before crossing the process boundary
+	// into the external processor. A hard crash after this commit is therefore
+	// discoverable by the reconciliation worker.
+	previousStatus := intent.Status
+	intent.Status = domain.StatusProcessing
+	intent.PendingCaptureAmount = 0
+	intent.NextAction = nil
+	intent.UpdatedAt = s.now().UTC()
+	attempt.Status = domain.AttemptPending
+	attempt.UpdatedAt = intent.UpdatedAt
+	eventType := ""
+	if previousStatus != domain.StatusProcessing {
+		eventType = "payment_intent.processing"
+	}
+	if _, err := s.savePaymentState(intent, &attempt, eventType); err != nil {
+		return domain.PaymentIntent{}, err
+	}
+
 	result, err := s.processor.Authorize(ctx, processor.AuthorizationRequest{
+		IdempotencyKey:  attempt.ID,
 		PaymentIntentID: intent.ID,
 		PaymentMethod:   method,
 		Amount:          intent.Amount,
@@ -236,11 +246,27 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 		Authenticated:   intent.AuthenticationDone,
 	})
 	if err != nil {
-		return domain.PaymentIntent{}, Internal("processor authorization call failed")
+		// The initial processing record already exists. Update the attempt's
+		// outcome to unknown without creating a duplicate processing event.
+		intent.UpdatedAt = s.now().UTC()
+		attempt.Status = domain.AttemptOutcomeUnknown
+		attempt.ProcessorReference = result.ProcessorReference
+		attempt.UpdatedAt = intent.UpdatedAt
+		updated, saveErr := s.savePaymentState(intent, &attempt, "")
+		if saveErr != nil {
+			return domain.PaymentIntent{}, saveErr
+		}
+		return updated, nil
 	}
+	return s.applyAuthorizationResult(ctx, intent, attempt, result)
+}
 
+// applyAuthorizationResult turns the processor's authoritative authorization
+// result into a PayRail state transition. It is shared by the normal request
+// path and the reconciliation path so both produce identical accounting/events.
+func (s *PaymentService) applyAuthorizationResult(ctx context.Context, intent domain.PaymentIntent, attempt domain.PaymentAttempt, result processor.AuthorizationResult) (domain.PaymentIntent, error) {
 	attempt.UpdatedAt = s.now().UTC()
-	intent.UpdatedAt = s.now().UTC()
+	intent.UpdatedAt = attempt.UpdatedAt
 	intent.NextAction = nil
 
 	switch result.Outcome {
@@ -248,20 +274,22 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 		intent.Status = domain.StatusRequiresAction
 		intent.NextAction = &domain.NextAction{Type: "simulated_3ds", Description: "Complete the simulated card authentication to continue."}
 		attempt.Status = domain.AttemptRequiresAction
+		return s.savePaymentState(intent, &attempt, "payment_intent.requires_action")
 	case processor.OutcomeDeclined:
 		intent.Status = domain.StatusRequiresPaymentMethod
 		intent.LastPaymentError = &domain.PaymentError{Code: result.FailureCode, Message: result.FailureMessage}
 		intent.AuthenticationDone = false
 		intent.ActiveAttemptID = ""
+		intent.PendingCaptureAmount = 0
 		attempt.Status = domain.AttemptDeclined
 		attempt.FailureCode = result.FailureCode
 		attempt.FailureMessage = result.FailureMessage
+		return s.savePaymentState(intent, &attempt, "payment_intent.payment_failed")
 	case processor.OutcomeUnknown:
-		// A timeout/ambiguous response is not a decline. Keep the intent in
-		// processing until a later reconciliation feature resolves the outcome.
 		intent.Status = domain.StatusProcessing
 		attempt.Status = domain.AttemptOutcomeUnknown
 		attempt.ProcessorReference = result.ProcessorReference
+		return s.savePaymentState(intent, &attempt, "")
 	case processor.OutcomeAuthorized:
 		intent.AuthorizationID = result.AuthorizationID
 		intent.AmountCapturable = intent.Amount
@@ -269,55 +297,160 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 		attempt.Status = domain.AttemptAuthorized
 		if intent.CaptureMethod == domain.CaptureManual {
 			intent.Status = domain.StatusRequiresCapture
-		} else {
-			captureResult, captureErr := s.processor.Capture(ctx, processor.CaptureRequest{
-				IdempotencyKey:  intent.ID + "/capture/1",
-				PaymentIntentID: intent.ID,
-				AuthorizationID: result.AuthorizationID,
-				Amount:          intent.Amount,
-				Currency:        intent.Currency,
-			})
-			if captureErr != nil {
-				// Authorization is known, but capture outcome is not. Do not
-				// pretend the payment succeeded; reconciliation is needed.
-				intent.Status = domain.StatusProcessing
-				attempt.Status = domain.AttemptOutcomeUnknown
-			} else {
-				intent.Status = domain.StatusSucceeded
-				intent.AmountReceived = intent.Amount
-				intent.AmountCapturable = 0
-				attempt.Status = domain.AttemptCaptured
-				attempt.ProcessorReference = captureResult.ProcessorReference
-				captureRecord, journal := s.buildCaptureAccounting(intent, captureResult, intent.Amount)
-				captured = &captureRecord
-				captureJournal = &journal
-			}
+			intent.PendingCaptureAmount = 0
+			return s.savePaymentState(intent, &attempt, "payment_intent.amount_capturable_updated")
 		}
+		return s.captureAuthorizedPayment(ctx, intent, attempt, intent.Amount)
 	default:
 		return domain.PaymentIntent{}, Internal("processor returned an unsupported authorization outcome")
 	}
+}
 
+// captureAuthorizedPayment persists the exact capture operation before calling
+// the processor. This closes the crash window between the external operation
+// and the local state update, including partial manual captures.
+func (s *PaymentService) captureAuthorizedPayment(ctx context.Context, intent domain.PaymentIntent, attempt domain.PaymentAttempt, amount int64) (domain.PaymentIntent, error) {
+	previousStatus := intent.Status
+	intent.Status = domain.StatusProcessing
+	intent.PendingCaptureAmount = amount
+	intent.UpdatedAt = s.now().UTC()
+	attempt.Status = domain.AttemptAuthorized
+	attempt.UpdatedAt = intent.UpdatedAt
 	eventType := ""
-	switch result.Outcome {
-	case processor.OutcomeRequiresAction:
-		eventType = "payment_intent.requires_action"
-	case processor.OutcomeDeclined:
-		eventType = "payment_intent.payment_failed"
-	case processor.OutcomeUnknown:
+	if previousStatus != domain.StatusProcessing {
 		eventType = "payment_intent.processing"
-	case processor.OutcomeAuthorized:
-		if intent.Status == domain.StatusRequiresCapture {
-			eventType = "payment_intent.amount_capturable_updated"
-		} else if intent.Status == domain.StatusSucceeded {
-			eventType = "payment_intent.succeeded"
-		} else {
-			eventType = "payment_intent.processing"
+	}
+	if _, err := s.savePaymentState(intent, &attempt, eventType); err != nil {
+		return domain.PaymentIntent{}, err
+	}
+
+	result, err := s.processor.Capture(ctx, processor.CaptureRequest{
+		IdempotencyKey:  intent.ID + "/capture/1",
+		PaymentIntentID: intent.ID,
+		AuthorizationID: intent.AuthorizationID,
+		Amount:          amount,
+		Currency:        intent.Currency,
+	})
+	if err != nil {
+		intent.UpdatedAt = s.now().UTC()
+		attempt.Status = domain.AttemptOutcomeUnknown
+		attempt.UpdatedAt = intent.UpdatedAt
+		updated, saveErr := s.savePaymentState(intent, &attempt, "")
+		if saveErr != nil {
+			return domain.PaymentIntent{}, saveErr
+		}
+		return updated, nil
+	}
+	return s.completeCapturedPayment(intent, attempt, amount, result)
+}
+
+func (s *PaymentService) completeCapturedPayment(intent domain.PaymentIntent, attempt domain.PaymentAttempt, amount int64, result processor.CaptureResult) (domain.PaymentIntent, error) {
+	now := s.now().UTC()
+	intent.Status = domain.StatusSucceeded
+	intent.AmountReceived = amount
+	intent.AmountCapturable = 0
+	intent.PendingCaptureAmount = 0
+	intent.UpdatedAt = now
+	attempt.Status = domain.AttemptCaptured
+	attempt.ProcessorReference = result.ProcessorReference
+	attempt.UpdatedAt = now
+	captureRecord, journal := s.buildCaptureAccounting(intent, result, amount)
+	return s.saveCapturedPaymentState(intent, &attempt, "payment_intent.succeeded", captureRecord, journal)
+}
+
+// ReconcileProcessingIntent looks up a payment operation whose original
+// processor response was ambiguous. It returns resolved=false when the
+// processor has no authoritative result yet.
+func (s *PaymentService) ReconcileProcessingIntent(ctx context.Context, intentID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	intent, err := s.repo.GetPaymentIntent(intentID)
+	if err != nil {
+		return false, MapStoreError(err, "payment intent")
+	}
+	if intent.Status != domain.StatusProcessing {
+		return false, nil
+	}
+	attempt, method, err := s.loadActiveAttempt(intent)
+	if err != nil {
+		return false, err
+	}
+
+	if intent.AuthorizationID == "" {
+		lookup, lookupErr := s.processor.LookupAuthorization(ctx, attempt.ID)
+		if lookupErr != nil {
+			return false, Internal("could not look up processor authorization")
+		}
+		result := lookup.Result
+		if !lookup.Found {
+			// No record means the process may have crashed after persisting the
+			// operation but before sending it. Re-submit the same request with
+			// the same idempotency key; a provider must deduplicate that key.
+			result, err = s.processor.Authorize(ctx, processor.AuthorizationRequest{
+				IdempotencyKey: attempt.ID, PaymentIntentID: intent.ID,
+				PaymentMethod: method, Amount: intent.Amount,
+				Currency: intent.Currency, Authenticated: intent.AuthenticationDone,
+			})
+			if err != nil {
+				attempt.Status = domain.AttemptOutcomeUnknown
+				attempt.UpdatedAt = s.now().UTC()
+				if _, saveErr := s.savePaymentState(intent, &attempt, ""); saveErr != nil {
+					return false, saveErr
+				}
+				return false, Internal("authorization retry outcome remains unknown")
+			}
+		}
+		updated, applyErr := s.applyAuthorizationResult(ctx, intent, attempt, result)
+		if applyErr != nil {
+			return false, applyErr
+		}
+		// Authorization may be recovered while its following automatic capture
+		// remains uncertain. A later pass resolves that separate operation.
+		return updated.Status != domain.StatusProcessing, nil
+	}
+
+	amount := intent.PendingCaptureAmount
+	if amount <= 0 {
+		// Compatibility fallback for records created before pending capture
+		// amounts were persisted. New operations always store this explicitly.
+		amount = intent.AmountCapturable
+		if amount <= 0 && intent.CaptureMethod == domain.CaptureAutomatic {
+			amount = intent.Amount
 		}
 	}
-	if captured != nil && captureJournal != nil {
-		return s.saveCapturedPaymentState(intent, &attempt, eventType, *captured, *captureJournal)
+	if amount <= 0 {
+		return false, nil
 	}
-	return s.savePaymentState(intent, &attempt, eventType)
+
+	lookup, lookupErr := s.processor.LookupCapture(ctx, intent.ID+"/capture/1")
+	if lookupErr != nil {
+		return false, Internal("could not look up processor capture")
+	}
+	var captureResult processor.CaptureResult
+	if lookup.Found {
+		if lookup.Request.PaymentIntentID != intent.ID || lookup.Request.AuthorizationID != intent.AuthorizationID || lookup.Request.Amount != amount {
+			return false, Conflict("processor capture lookup does not match the local payment intent")
+		}
+		captureResult = lookup.Result
+	} else {
+		// The processor may not have received the original capture request.
+		// Re-submit the persisted amount using the same stable operation key.
+		captureResult, err = s.processor.Capture(ctx, processor.CaptureRequest{
+			IdempotencyKey: intent.ID + "/capture/1", PaymentIntentID: intent.ID,
+			AuthorizationID: intent.AuthorizationID, Amount: amount, Currency: intent.Currency,
+		})
+		if err != nil {
+			attempt.Status = domain.AttemptOutcomeUnknown
+			attempt.UpdatedAt = s.now().UTC()
+			if _, saveErr := s.savePaymentState(intent, &attempt, ""); saveErr != nil {
+				return false, saveErr
+			}
+			return false, Internal("capture retry outcome remains unknown")
+		}
+	}
+	_, err = s.completeCapturedPayment(intent, attempt, amount, captureResult)
+	return err == nil, err
 }
 
 func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToCapture int64) (domain.PaymentIntent, error) {
@@ -337,34 +470,11 @@ func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToC
 	if amountToCapture <= 0 || amountToCapture > intent.AmountCapturable {
 		return domain.PaymentIntent{}, BadRequest("amount_to_capture must be greater than zero and no more than amount_capturable")
 	}
-
-	result, err := s.processor.Capture(ctx, processor.CaptureRequest{
-		IdempotencyKey:  intent.ID + "/capture/1",
-		PaymentIntentID: intent.ID,
-		AuthorizationID: intent.AuthorizationID,
-		Amount:          amountToCapture,
-		Currency:        intent.Currency,
-	})
-	if err != nil {
-		return domain.PaymentIntent{}, Internal("processor capture call failed")
-	}
-
-	intent.Status = domain.StatusSucceeded
-	intent.AmountReceived = amountToCapture
-	// This first version models a single final capture. Any uncaptured
-	// remainder is released rather than left available for a second capture.
-	intent.AmountCapturable = 0
-	intent.UpdatedAt = s.now().UTC()
-
 	attempt, _, err := s.loadActiveAttempt(intent)
 	if err != nil {
 		return domain.PaymentIntent{}, err
 	}
-	attempt.Status = domain.AttemptCaptured
-	attempt.ProcessorReference = result.ProcessorReference
-	attempt.UpdatedAt = s.now().UTC()
-	captureRecord, journal := s.buildCaptureAccounting(intent, result, amountToCapture)
-	return s.saveCapturedPaymentState(intent, &attempt, "payment_intent.succeeded", captureRecord, journal)
+	return s.captureAuthorizedPayment(ctx, intent, attempt, amountToCapture)
 }
 
 func (s *PaymentService) Cancel(intentID string) (domain.PaymentIntent, error) {

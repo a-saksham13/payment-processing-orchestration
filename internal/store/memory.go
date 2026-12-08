@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ type Repository interface {
 	SaveAttempt(domain.PaymentAttempt) error
 	ListAttempts(paymentIntentID string) ([]domain.PaymentAttempt, error)
 	ListOutboxEvents(limit int) ([]domain.OutboxEvent, error)
+	ListProcessingPaymentIntents(limit int) ([]domain.PaymentIntent, error)
 }
 
 // MemoryRepository is intentionally process-local. It is useful for learning
@@ -113,6 +115,9 @@ func (r *MemoryRepository) CreatePaymentIntentWithEvent(p domain.PaymentIntent, 
 // SavePaymentState atomically updates the PaymentIntent, its optional attempt,
 // and its optional outbox event under one repository lock.
 func (r *MemoryRepository) SavePaymentState(p domain.PaymentIntent, attempt *domain.PaymentAttempt, event *domain.OutboxEvent) error {
+	if p.PendingCaptureAmount < 0 || p.PendingCaptureAmount > p.Amount {
+		return ErrConflict
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if _, exists := r.intents[p.ID]; !exists {
@@ -249,6 +254,33 @@ func (r *MemoryRepository) ListAttempts(paymentIntentID string) ([]domain.Paymen
 	result := make([]domain.PaymentAttempt, 0, len(ids))
 	for _, id := range ids {
 		result = append(result, r.attempts[id])
+	}
+	return result, nil
+}
+
+// ListProcessingPaymentIntents returns payments whose processor outcome is
+// not yet final. The reconciler inspects their active attempts and asks the
+// processor adapter for authoritative operation state.
+func (r *MemoryRepository) ListProcessingPaymentIntents(limit int) ([]domain.PaymentIntent, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	result := make([]domain.PaymentIntent, 0)
+	for _, intent := range r.intents {
+		if intent.Status == domain.StatusProcessing {
+			result = append(result, intent.Clone())
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].UpdatedAt.Equal(result[j].UpdatedAt) {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].UpdatedAt.Before(result[j].UpdatedAt)
+	})
+	if len(result) > limit {
+		result = result[:limit]
 	}
 	return result, nil
 }

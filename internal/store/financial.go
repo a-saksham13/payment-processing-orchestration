@@ -16,6 +16,7 @@ type FinancialRepository interface {
 	CompleteRefund(refundID, processorReference string, journal domain.LedgerJournalEntry, event domain.OutboxEvent, now time.Time) error
 	GetRefund(id string) (domain.Refund, error)
 	ListRefunds(paymentIntentID string, limit int) ([]domain.Refund, error)
+	ListPendingRefunds(limit int) ([]domain.Refund, error)
 	GetCaptureByPaymentIntent(paymentIntentID string) (domain.Capture, error)
 	GetBalance(merchantID, currency string) (domain.Balance, error)
 	ListLedgerJournalEntries(merchantID, currency string, limit int) ([]domain.LedgerJournalEntry, error)

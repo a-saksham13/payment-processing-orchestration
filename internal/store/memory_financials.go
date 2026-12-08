@@ -169,6 +169,32 @@ func (r *MemoryRepository) ListRefunds(paymentIntentID string, limit int) ([]dom
 	return result, nil
 }
 
+// ListPendingRefunds returns a bounded set of refunds whose processor outcome
+// is not yet known. They remain reserved until reconciliation resolves them.
+func (r *MemoryRepository) ListPendingRefunds(limit int) ([]domain.Refund, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	result := make([]domain.Refund, 0)
+	for _, refund := range r.refunds {
+		if refund.Status == domain.RefundPending {
+			result = append(result, refund)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].CreatedAt.Before(result[j].CreatedAt)
+	})
+	if len(result) > limit {
+		result = result[:limit]
+	}
+	return result, nil
+}
+
 func (r *MemoryRepository) GetCaptureByPaymentIntent(paymentIntentID string) (domain.Capture, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

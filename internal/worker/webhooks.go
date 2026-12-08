@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/example/payrail/internal/domain"
+	"github.com/example/payrail/internal/observability"
 	"github.com/example/payrail/internal/store"
 	"github.com/example/payrail/internal/webhook"
 )
@@ -30,6 +31,7 @@ type Config struct {
 	BaseRetryDelay time.Duration
 	MaxRetryDelay  time.Duration
 	MaxAttempts    int
+	Metrics        *observability.Metrics
 }
 
 func DefaultConfig(workerID string) Config {
@@ -93,6 +95,13 @@ func (r *WebhookRunner) runLoop(ctx context.Context, workerID string, process fu
 	for {
 		if _, err := process(ctx, workerID); err != nil && ctx.Err() == nil {
 			r.logger.Error("webhook worker batch failed", "worker_id", workerID, "error", err)
+			if r.config.Metrics != nil {
+				kind := "delivery"
+				if strings.HasSuffix(workerID, "-fanout") {
+					kind = "fanout"
+				}
+				r.config.Metrics.RecordWorkerError(kind)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -204,6 +213,12 @@ func (r *WebhookRunner) ProcessDeliveriesOnce(ctx context.Context, workerID stri
 
 func (r *WebhookRunner) deliverOne(ctx context.Context, workerID string, job domain.WebhookDeliveryJob) error {
 	started := time.Now()
+	resultLabel := "transport_error"
+	defer func() {
+		if r.config.Metrics != nil {
+			r.config.Metrics.RecordWebhookAttempt(resultLabel, time.Since(started))
+		}
+	}()
 	timestamp := r.now().UTC()
 	requestCtx, cancel := context.WithTimeout(ctx, r.config.RequestTimeout)
 	defer cancel()
@@ -227,16 +242,20 @@ func (r *WebhookRunner) deliverOne(ctx context.Context, workerID string, job dom
 	defer response.Body.Close()
 	responseBytes, readErr := io.ReadAll(io.LimitReader(response.Body, maxStoredResponseBody))
 	if readErr != nil {
+		resultLabel = "response_read_error"
 		return r.scheduleDeliveryRetry(workerID, job, response.StatusCode, string(responseBytes), readErr.Error(), time.Since(started), timestamp)
 	}
 	responseBody := strings.TrimSpace(string(responseBytes))
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		if err := r.webhooks.CompleteWebhookDelivery(job.Delivery.ID, workerID, response.StatusCode, responseBody, time.Since(started), r.now().UTC()); err != nil {
+			resultLabel = "acknowledgement_error"
 			return fmt.Errorf("acknowledge webhook delivery %s: %w", job.Delivery.ID, err)
 		}
+		resultLabel = "success"
 		r.logger.Info("webhook delivered", "delivery_id", job.Delivery.ID, "event_id", job.Delivery.EventID, "endpoint_id", job.Endpoint.ID, "http_status", response.StatusCode, "attempt", job.Delivery.Attempts)
 		return nil
 	}
+	resultLabel = "http_error"
 	return r.scheduleDeliveryRetry(workerID, job, response.StatusCode, responseBody,
 		fmt.Sprintf("destination returned HTTP %d", response.StatusCode), time.Since(started), timestamp)
 }
@@ -248,7 +267,11 @@ func (r *WebhookRunner) scheduleDeliveryRetry(workerID string, job domain.Webhoo
 		responseBody, lastError, duration, availableAt, now, r.config.MaxAttempts); err != nil {
 		return fmt.Errorf("schedule retry for webhook delivery %s: %w", job.Delivery.ID, err)
 	}
-	if job.Delivery.Attempts >= r.config.MaxAttempts {
+	deadLetter := job.Delivery.Attempts >= r.config.MaxAttempts
+	if r.config.Metrics != nil {
+		r.config.Metrics.RecordWebhookRetry(deadLetter)
+	}
+	if deadLetter {
 		r.logger.Error("webhook delivery moved to dead-letter queue", "delivery_id", job.Delivery.ID, "event_id", job.Delivery.EventID, "attempts", job.Delivery.Attempts, "error", lastError)
 	} else {
 		r.logger.Warn("webhook delivery will be retried", "delivery_id", job.Delivery.ID, "attempt", job.Delivery.Attempts, "retry_in", delay, "error", lastError)

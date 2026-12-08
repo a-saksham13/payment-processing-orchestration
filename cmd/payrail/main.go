@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,9 +21,14 @@ import (
 	"github.com/example/payrail/internal/service"
 	"github.com/example/payrail/internal/store"
 	"github.com/example/payrail/internal/worker"
+	"github.com/joho/godotenv"
 )
 
 func main() {
+	if err := godotenv.Load(); err != nil {
+		log.Println("No .env file found; using system environment variables")
+	}
+
 	logger := newLogger(os.Getenv("LOG_LEVEL"))
 	port := os.Getenv("PORT")
 	if port == "" {

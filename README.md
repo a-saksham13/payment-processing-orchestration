@@ -2,7 +2,7 @@
 
 A payment-processing backend project that models a PaymentIntent-style lifecycle and the reliability concerns around it.
 
-**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, double-entry financial ledger, refunds, settlement and payout simulation, processor-operation reconciliation, controlled failure injection, and Prometheus-compatible operational metrics.
+**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, double-entry financial ledger, refunds, settlement and payout simulation, processor-operation reconciliation, controlled failure injection, Prometheus-compatible metrics, optimistic PaymentIntent concurrency, concurrency tests, and an HTTP load-test harness.
 
 ## What is implemented
 
@@ -39,12 +39,15 @@ A payment-processing backend project that models a PaymentIntent-style lifecycle
 - Inject one-shot response-loss failures after the simulated processor records successful operations.
 - Expose bounded-cardinality Prometheus text metrics for API requests, webhook delivery, worker failures, and reconciliation.
 - Run reconciliation as a separate background loop alongside webhook fan-out and delivery.
+- Use a `PaymentIntent.version` compare-and-swap check in repository updates so stale writes from separate service instances are rejected.
+- Exercise cross-instance confirmation, reconciliation, and refund races with deterministic concurrency tests.
+- Run an external-client-style HTTP load test with configurable duration/concurrency and P50/P95/P99 latency reporting.
 - Validate request JSON and reject unknown fields.
 
 ## Not implemented yet
 
 - Integration with a real processor's idempotency and lookup APIs. The simulated processor retains operation results only in process memory, so this reconciliation exercise models a lost response while the process remains alive, not recovery across a PayRail/simulator restart.
-- Replacement of the service-wide in-process payment mutation mutex with database-level multi-instance concurrency control. Repository uniqueness and processor idempotency prevent duplicate financial effects in common races, but reconciliation candidate claiming is not yet distributed-leased.
+- A distributed lease/claim protocol for reconciliation candidates. Multiple instances can perform redundant lookups or idempotent re-submissions for the same unresolved operation; optimistic PaymentIntent revisions protect local finalization.
 - Authentication/authorization for merchant-facing APIs, encrypted webhook-secret storage, and comprehensive production-grade SSRF controls. This project is a local learning simulator and must not be exposed as an untrusted public service.
 - Real Stripe API integration or actual payment-method collection.
 - Disputes, chargebacks, reserves, payout failures, multicapture, and asynchronous payment methods.
@@ -170,7 +173,7 @@ Configuration:
 - `RECONCILIATION_BATCH_SIZE` (default `100`)
 - `PAYRAIL_ENABLE_FAULT_INJECTION` (default `false`, loopback-only)
 
-The simulator's operation lookup cache is process-local. In a real PSP integration, lookup/idempotency records would be held by the external processor and would survive restarts. Multi-instance reconciliation candidate leases and production alerting are future work. A `processing` PaymentIntent and `pending_capture_amount` record the operation before the processor call; migration `005_pending_capture_recovery.sql` adds the durable capture amount needed to replay an uncertain partial capture.
+The simulator's operation lookup cache is process-local. In a real PSP integration, lookup/idempotency records would be held by the external processor and would survive restarts. Multi-instance reconciliation candidate leasing and production alerting remain future work. PaymentIntent writes use an optimistic `version` compare-and-swap check, introduced by migration `006_payment_intent_versions.sql`; reconciliation scans may still select the same candidate on multiple instances, but stable processor keys and version checks prevent duplicate local finalization. A `processing` PaymentIntent and `pending_capture_amount` record the operation before the processor call; migration `005_pending_capture_recovery.sql` stores the exact amount needed to replay an uncertain partial capture.
 
 ## Transactional outbox
 
@@ -426,16 +429,19 @@ All POST endpoints require `Content-Type: application/json`. Empty-action reques
 payrail/
 ├── cmd/payrail/             # Application entry point and optional pgx driver registration
 ├── cmd/webhook-receiver/    # Local receiver that verifies signed events and deduplicates event IDs
+├── cmd/loadtest/            # External-client-style payment API load-test tool
 ├── internal/
 │   ├── domain/              # Payment entities, events, enums and validation
 │   ├── httpapi/             # HTTP routes, JSON parsing and idempotency middleware
+│   ├── observability/       # Bounded-cardinality Prometheus metrics
 │   ├── processor/           # Processor interface and deterministic simulator
 │   ├── service/             # Payment lifecycle, webhook, refund, ledger, and payout workflows
 │   ├── webhook/             # Timestamped HMAC signature creation and verification
-│   ├── worker/              # Outbox fan-out and concurrent webhook delivery workers
+│   ├── worker/              # Outbox fan-out, webhook delivery, and reconciliation workers
 │   └── store/               # In-memory and PostgreSQL repositories, ledger, outbox, and migrations
 │       └── migrations/      # Versioned PostgreSQL schema migrations
-├── docs/                    # Architecture and implementation notes
+├── docs/                    # Architecture, implementation notes, and benchmark guides
+├── benchmarks/              # Raw benchmark JSON artifacts
 ├── examples/                # Example API requests
 ├── docker-compose.yml       # Local PostgreSQL + PayRail environment
 ├── Dockerfile
@@ -451,9 +457,10 @@ payrail/
 - A declined attempt can be retried using the same PaymentIntent and a different PaymentMethod.
 - A timeout/ambiguous processor result is not automatically a decline. The system keeps it in `processing` pending reconciliation.
 - Idempotency is scoped by HTTP method and request URI. The request body fingerprint prevents accidentally reusing a key for a different mutation.
-- PostgreSQL transactions make local PaymentIntent/PaymentAttempt/outbox writes atomic. The service still has an in-process mutation lock; safe multi-instance payment mutation coordination is future work.
+- PostgreSQL transactions make local PaymentIntent/PaymentAttempt/outbox writes atomic. PaymentIntent mutations use optimistic concurrency: updates match the previously read `version` and increment it, so stale writers receive a conflict across separate PayRail instances.
 - PostgreSQL idempotency reservations are shared across instances, but the payment operation and cached HTTP response are not yet one atomic unit. A crash in that gap leaves a durable in-progress key that blocks duplicate execution until operational recovery.
 - Outbox fan-out and webhook deliveries are separate stages. Both use leases; delivery retries are at-least-once and consumers must deduplicate event IDs.
+- Reconciliation candidate scans are bounded but not yet protected by a dedicated distributed lease. Multiple instances may inspect the same unresolved operation; stable processor idempotency keys and optimistic local state updates prevent duplicate local completion, but may cause redundant processor lookups.
 
 ## Development commands
 
@@ -462,7 +469,18 @@ make test
 make test-race
 make vet
 make fmt
+go build ./cmd/loadtest
 ```
+
+## Load testing and reliability experiments
+
+The separate `cmd/loadtest` client exercises PaymentIntent creation and confirmation over HTTP. Start PayRail in one terminal, then run:
+
+```bash
+go run ./cmd/loadtest -duration 30s -concurrency 10 -json benchmark-results.json
+```
+
+See [`docs/benchmarking.md`](docs/benchmarking.md) for concurrency sweeps, the exploratory local results, and the PostgreSQL integration-test command. The load test measures the local simulator, not a real processor or production capacity.
 
 ## Captures, ledger, refunds, settlement, and payouts
 

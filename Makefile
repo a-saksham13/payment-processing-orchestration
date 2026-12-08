@@ -1,4 +1,4 @@
-.PHONY: run run-postgres run-receiver compose-up test test-race vet fmt check
+.PHONY: run run-postgres run-receiver compose-up loadtest test test-race vet fmt check
 
 run:
 	go run ./cmd/payrail
@@ -22,6 +22,9 @@ run-postgres:
 
 run-receiver:
 	go run ./cmd/webhook-receiver
+
+loadtest:
+	go run ./cmd/loadtest -base-url $${BASE_URL:-http://127.0.0.1:8080} -duration $${DURATION:-15s} -concurrency $${CONCURRENCY:-8} -json $${REPORT:-benchmark-results.json}
 
 compose-up:
 	docker compose up --build

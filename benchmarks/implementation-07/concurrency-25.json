@@ -1,0 +1,22 @@
+{
+  "run_id": "59a80efcf9972592",
+  "base_url": "http://127.0.0.1:18081",
+  "go_version": "go1.23.2",
+  "cpus": 5,
+  "concurrency": 25,
+  "configured_duration": "5s",
+  "actual_duration_seconds": 5.004043721,
+  "amount_minor": 49900,
+  "currency": "INR",
+  "successful_payments": 11065,
+  "failed_payments": 0,
+  "http_requests": 22170,
+  "payments_per_second": 2211.2116953664,
+  "http_requests_per_second": 4430.41692600751,
+  "p50_ms": 9.847962,
+  "p95_ms": 24.189122,
+  "p99_ms": 34.733534,
+  "min_ms": 0.226262,
+  "max_ms": 74.2685,
+  "generated_at": "2026-12-08T12:27:04.360318483Z"
+}

@@ -11,8 +11,16 @@ import (
 func (r *MemoryRepository) SaveCapturedPaymentState(intent domain.PaymentIntent, attempt *domain.PaymentAttempt, event domain.OutboxEvent, capture domain.Capture, journal domain.LedgerJournalEntry) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.intents[intent.ID]; !ok {
+	current, ok := r.intents[intent.ID]
+	if !ok {
 		return ErrNotFound
+	}
+	expectedVersion := intent.Version
+	if expectedVersion < 1 {
+		expectedVersion = 1
+	}
+	if current.Version != expectedVersion {
+		return ErrConflict
 	}
 	if err := validateCaptureRecord(intent, capture); err != nil {
 		return ErrConflict
@@ -40,6 +48,7 @@ func (r *MemoryRepository) SaveCapturedPaymentState(intent domain.PaymentIntent,
 	if err := r.appendJournalLocked(journal); err != nil {
 		return err
 	}
+	intent.Version = expectedVersion + 1
 	r.intents[intent.ID] = intent.Clone()
 	if attempt != nil {
 		if _, exists := r.attempts[attempt.ID]; !exists {
@@ -91,6 +100,7 @@ func (r *MemoryRepository) ReserveRefund(refund domain.Refund, journal domain.Le
 	}
 	intent.AmountRefundPending += refund.Amount
 	intent.UpdatedAt = refund.UpdatedAt
+	intent.Version++
 	if err := r.appendJournalLocked(journal); err != nil {
 		return err
 	}

@@ -364,3 +364,49 @@ func TestFullRefundCanCreateMerchantNegativeAvailableBalance(t *testing.T) {
 		t.Fatalf("unexpected balance after full refund: %#v", balance)
 	}
 }
+
+func TestConcurrentRefundsAcrossFinancialServiceInstancesRemainBounded(t *testing.T) {
+	repo, _, _, intent := newCapturedPayment(t)
+	proc := processor.NewSimulatedProcessor()
+	// The PaymentIntent/capture were created by an earlier processor instance;
+	// refund execution itself is shared by both financial service instances.
+	shared := &barrierPaymentRepository{
+		Repository: repo,
+		targetID:   intent.ID,
+		release:    make(chan struct{}),
+	}
+	serviceA := NewFinancialService(shared, proc)
+	serviceB := NewFinancialService(shared, proc)
+
+	results := make(chan error, 2)
+	start := make(chan struct{})
+	for _, svc := range []*FinancialService{serviceA, serviceB} {
+		go func(svc *FinancialService) {
+			<-start
+			_, err := svc.CreateRefund(context.Background(), intent.ID, 30000, "requested_by_customer")
+			results <- err
+		}(svc)
+	}
+	close(start)
+
+	succeeded := 0
+	failed := 0
+	for i := 0; i < 2; i++ {
+		if err := <-results; err == nil {
+			succeeded++
+		} else {
+			failed++
+		}
+	}
+	if succeeded != 1 || failed != 1 {
+		t.Fatalf("succeeded=%d failed=%d, want one success and one rejection", succeeded, failed)
+	}
+
+	stored, err := repo.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.AmountRefunded+stored.AmountRefundPending > stored.AmountReceived {
+		t.Fatalf("refund totals exceeded captured amount: refunded=%d pending=%d received=%d", stored.AmountRefunded, stored.AmountRefundPending, stored.AmountReceived)
+	}
+}

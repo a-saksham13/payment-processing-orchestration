@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document describes the combined architecture built across implementations 01-06: the PaymentIntent API and lifecycle, simulated processor, PostgreSQL persistence, transactional outbox, signed webhook delivery, double-entry financial ledger, refunds, settlement, payouts, and the first reliability/reconciliation layer.
+This document describes the combined architecture built across implementations 01-07: the PaymentIntent API and lifecycle, simulated processor, PostgreSQL persistence, transactional outbox, signed webhook delivery, double-entry financial ledger, refunds, settlement, payouts, financial workflows, processor reconciliation, optimistic PaymentIntent concurrency, failure injection, metrics, and local load testing.
 
 
 ## Reliability and reconciliation
@@ -13,9 +13,11 @@ A background `ReconciliationRunner` invokes `ReconciliationService.ReconcileOnce
 
 The `/metrics` endpoint exports Prometheus text metrics. `observability.Metrics` uses bounded labels (route pattern, method, status, and finite outcome names) and excludes resource IDs, raw URL paths, customer data, and payment amounts. API instrumentation wraps the HTTP handler; webhook workers record attempts, retries, dead letters, and errors; the reconciliation runner records runs and resolved/unresolved candidates.
 
-Migration `004_reliability_indexes.sql` adds partial indexes for reconciliation candidate scans. Migration `005_pending_capture_recovery.sql` stores the exact pending capture amount so a partially captured payment can be safely retried after an interrupted operation.
+Migration `004_reliability_indexes.sql` adds partial indexes for reconciliation candidate scans. Migration `005_pending_capture_recovery.sql` stores the exact pending capture amount so a partially captured payment can be safely retried after an interrupted operation. Migration `006_payment_intent_versions.sql` adds the optimistic-concurrency revision used by repository compare-and-swap updates.
 
-Current multi-instance limitation: processor idempotency and database uniqueness prevent duplicate processor operations and duplicate journal insertion in common races, but the reconciliation candidate scan itself does not yet use a distributed lease. Payment mutation serialization is still process-local. A production design would add database-backed candidate leases or row locking and optimistic/concurrent state transition checks. Repeated processor operations are only safe if the real provider honors the supplied idempotency keys.
+PaymentIntent mutations now use optimistic concurrency control. Each object carries an internal `version`; PostgreSQL updates use `WHERE id = $id AND version = $expected`, increment the version on success, and return a conflict when the row has changed. The in-memory repository performs the equivalent comparison under its mutex. The former service-wide `PaymentService` mutex was removed because it only serialized goroutines inside one process and did not coordinate separate instances. Deterministic tests create two independent services that read the same revision and race to confirm or reconcile; one writer commits and the stale writer receives a conflict. Concurrent refund tests also verify that refund totals cannot exceed the captured amount.
+
+The reconciliation candidate scan is still bounded but not protected by a dedicated distributed lease. Multiple instances can inspect the same unresolved operation. Stable processor idempotency keys prevent duplicate external effects when the provider honors them, and version checks prevent stale local finalization, but duplicate lookups/re-submissions can still occur. A production implementation should add a database-backed reconciliation lease or `FOR UPDATE SKIP LOCKED` claim protocol.
 
 ## Financial data flow
 
@@ -163,9 +165,27 @@ Migration `003_financial_core.sql` adds:
 
 The capture/payment state/event, refund reservation, refund completion, settlement, payout creation, and payout completion each persist their related records in database transactions.
 
+## Optimistic PaymentIntent concurrency
+
+`PaymentIntent.Version` is an internal revision token (`json:"-"`), not a public API field. New PaymentIntents start at version 1. A repository update includes the revision observed by the caller. PostgreSQL executes an update equivalent to:
+
+```sql
+UPDATE payment_intents
+SET ..., version = version + 1
+WHERE id = $1 AND version = $expected_version;
+```
+
+If no row is updated, the repository returns `ErrConflict`. The in-memory repository performs the same compare-and-swap check while holding its mutex. `PaymentService` no longer holds one process-wide mutex around all mutations: unrelated payments can progress concurrently, and separate application instances are coordinated by the shared database revision. The financial repository also increments the PaymentIntent version when refund totals change. Migration `006_payment_intent_versions.sql` adds the column.
+
+Tests use two independent service instances sharing a repository, synchronized so both read the same revision before racing. They assert one winner, one stale-writer conflict, and one resulting capture/journal. An opt-in PostgreSQL integration test in `internal/store/postgres_concurrency_integration_test.go` exercises two independent repository pools and verifies both compare-and-swap rejection and transaction rollback. Run it against a disposable database with `PAYRAIL_TEST_DATABASE_URL=... go test -tags postgres ./internal/store`.
+
+## Load testing
+
+`cmd/loadtest` acts as an external merchant client. It creates one successful simulated card PaymentMethod per worker, then repeatedly creates and confirms PaymentIntents over HTTP. It reports complete payments/second, HTTP requests/second, end-to-end P50/P95/P99 latency, and failures. A unique cryptographic run ID scopes its idempotency keys, so repeated benchmark invocations do not replay records from earlier runs. The measured sweep and its limitations are documented in `docs/benchmark-results.md`; execution instructions are in `docs/benchmarking.md`.
+
 ## Current limitations
 
-- The PostgreSQL migration and runtime paths have not been executed in this environment because Docker/PostgreSQL and outbound Go module downloads are unavailable. Run `docker compose up --build` locally to verify the pgx driver, migration 003, and real transaction behaviour.
+- The PostgreSQL migration and runtime paths have not been executed in this environment because Docker/PostgreSQL and outbound Go module downloads are unavailable. Run `docker compose up --build` locally to verify the pgx driver, migrations, optimistic version updates, and real transaction behaviour.
 - The optional pgx driver is build-tagged (`postgres`). The starting project ZIP does not include `go.sum`; this environment could not reach the Go module proxy to generate it.
 - The financial model has one demo merchant (`merch_demo`) and no merchant authentication/authorization. Do not expose these endpoints to untrusted callers.
 - One final capture per PaymentIntent is supported. Multicapture is not implemented.
@@ -174,4 +194,4 @@ The capture/payment state/event, refund reservation, refund completion, settleme
 - Refunds with ambiguous processor outcomes remain pending with funds reserved until the reconciliation worker finds an authoritative processor result.
 - The simulated processor is idempotent and queryable for authorization, capture, and refund operation keys. Its records are process-local and do not survive simulator restart.
 - The ledger does not yet model disputes, chargebacks, reserves, payout failures, taxes, negative-balance recovery, or bank-statement reconciliation.
-- Payment mutation serialization remains process-local; multi-instance PaymentIntent state races need database-level concurrency control in the reliability phase.
+- PaymentIntent updates use optimistic versions, but reconciliation candidate scans do not yet use distributed leases. Two instances may perform redundant lookups or safe re-submissions for the same stable processor key.

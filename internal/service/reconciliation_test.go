@@ -340,3 +340,75 @@ func TestReconciliationCanResolveAuthorizationAndCaptureInSeparatePasses(t *test
 		t.Fatalf("status=%s, want succeeded", resolved.Status)
 	}
 }
+
+func TestConcurrentReconciliationAcrossServiceInstancesCreatesOneCapture(t *testing.T) {
+	repo := store.NewMemoryRepository()
+	proc := processor.NewSimulatedProcessor()
+	creator := NewPaymentService(repo, proc)
+	intent, method := createIntentAndMethod(t, creator, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioAmbiguous)
+	pending, err := creator.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil || pending.Status != domain.StatusProcessing {
+		t.Fatalf("setup confirmation = status %q, error %v", pending.Status, err)
+	}
+
+	shared := &barrierPaymentRepository{
+		Repository: repo,
+		targetID:   intent.ID,
+		release:    make(chan struct{}),
+	}
+	serviceA := NewPaymentService(shared, proc)
+	serviceB := NewPaymentService(shared, proc)
+	type result struct {
+		resolved bool
+		err      error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, svc := range []*PaymentService{serviceA, serviceB} {
+		go func(svc *PaymentService) {
+			<-start
+			resolved, err := svc.ReconcileProcessingIntent(context.Background(), intent.ID)
+			results <- result{resolved: resolved, err: err}
+		}(svc)
+	}
+	close(start)
+
+	completed := 0
+	conflicted := 0
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.err == nil && got.resolved {
+			completed++
+		} else if got.err != nil {
+			conflicted++
+		}
+	}
+	if completed != 1 || conflicted != 1 {
+		t.Fatalf("completed=%d conflicted=%d, want exactly one winner", completed, conflicted)
+	}
+
+	financial := NewFinancialService(repo, proc)
+	stored, err := creator.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != domain.StatusSucceeded || stored.AmountReceived != intent.Amount {
+		t.Fatalf("unexpected final payment: status=%s received=%d", stored.Status, stored.AmountReceived)
+	}
+	if _, err := financial.GetCapture(intent.ID); err != nil {
+		t.Fatalf("capture should be committed exactly once: %v", err)
+	}
+	journals, err := financial.ListLedgerEntries(domain.DemoMerchantID, "INR", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureJournals := 0
+	for _, journal := range journals {
+		if journal.ReferenceType == "capture" && journal.ReferenceID != "" {
+			captureJournals++
+		}
+	}
+	if captureJournals != 1 {
+		t.Fatalf("capture journal count=%d, want 1", captureJournals)
+	}
+}

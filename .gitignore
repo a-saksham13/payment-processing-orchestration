@@ -5,3 +5,5 @@
 .DS_Store
 /payrail
 /webhook-receiver
+/loadtest
+/benchmark-results.json

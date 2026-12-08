@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 
 	"github.com/example/payrail/internal/domain"
@@ -303,5 +304,88 @@ func TestAuthenticationAndCancellationEmitEvents(t *testing.T) {
 		if events[i].Type != want[i] {
 			t.Errorf("event %d = %q, want %q", i, events[i].Type, want[i])
 		}
+	}
+}
+
+type barrierPaymentRepository struct {
+	store.Repository
+	targetID string
+	arrived  int32
+	release  chan struct{}
+}
+
+func (r *barrierPaymentRepository) GetPaymentIntent(id string) (domain.PaymentIntent, error) {
+	intent, err := r.Repository.GetPaymentIntent(id)
+	if err != nil || id != r.targetID {
+		return intent, err
+	}
+	count := atomic.AddInt32(&r.arrived, 1)
+	if count == 2 {
+		close(r.release)
+	}
+	if count <= 2 {
+		<-r.release
+	}
+	return intent, nil
+}
+
+func TestConcurrentConfirmAcrossServiceInstancesUsesOptimisticVersion(t *testing.T) {
+	repo := store.NewMemoryRepository()
+	processorAdapter := processor.NewSimulatedProcessor()
+	creator := NewPaymentService(repo, processorAdapter)
+	intent, method := createIntentAndMethod(t, creator, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+
+	shared := &barrierPaymentRepository{
+		Repository: repo,
+		targetID:   intent.ID,
+		release:    make(chan struct{}),
+	}
+	serviceA := NewPaymentService(shared, processorAdapter)
+	serviceB := NewPaymentService(shared, processorAdapter)
+
+	type result struct {
+		intent domain.PaymentIntent
+		err    error
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for _, svc := range []*PaymentService{serviceA, serviceB} {
+		go func(svc *PaymentService) {
+			<-start
+			created, err := svc.Confirm(context.Background(), intent.ID, method.ID)
+			results <- result{intent: created, err: err}
+		}(svc)
+	}
+	close(start)
+
+	successes := 0
+	conflicts := 0
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.err == nil {
+			successes++
+			if got.intent.Status != domain.StatusSucceeded {
+				t.Fatalf("successful confirmation status=%s, want succeeded", got.intent.Status)
+			}
+		} else {
+			conflicts++
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("successes=%d conflicts=%d, want exactly one of each", successes, conflicts)
+	}
+	attempts, err := creator.ListAttempts(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 1 {
+		t.Fatalf("attempt count=%d, want 1", len(attempts))
+	}
+	stored, err := creator.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != domain.StatusSucceeded || stored.Version < 3 {
+		t.Fatalf("unexpected final PaymentIntent: status=%s version=%d", stored.Status, stored.Version)
 	}
 }

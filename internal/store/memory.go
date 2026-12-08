@@ -91,6 +91,9 @@ func (r *MemoryRepository) CreatePaymentIntent(p domain.PaymentIntent) error {
 	if _, exists := r.intents[p.ID]; exists {
 		return ErrConflict
 	}
+	if p.Version < 1 {
+		p.Version = 1
+	}
 	r.intents[p.ID] = p.Clone()
 	return nil
 }
@@ -100,6 +103,9 @@ func (r *MemoryRepository) CreatePaymentIntentWithEvent(p domain.PaymentIntent, 
 	defer r.mu.Unlock()
 	if _, exists := r.intents[p.ID]; exists {
 		return ErrConflict
+	}
+	if p.Version < 1 {
+		p.Version = 1
 	}
 	if err := validateOutboxEvent(event, p.ID); err != nil {
 		return err
@@ -120,8 +126,16 @@ func (r *MemoryRepository) SavePaymentState(p domain.PaymentIntent, attempt *dom
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.intents[p.ID]; !exists {
+	current, exists := r.intents[p.ID]
+	if !exists {
 		return ErrNotFound
+	}
+	expectedVersion := p.Version
+	if expectedVersion < 1 {
+		expectedVersion = 1 // Compatibility for older in-memory fixtures.
+	}
+	if current.Version != expectedVersion {
+		return ErrConflict
 	}
 	if attempt != nil {
 		if attempt.PaymentIntentID != p.ID || attempt.ID == "" || attempt.AttemptNumber <= 0 {
@@ -154,6 +168,7 @@ func (r *MemoryRepository) SavePaymentState(p domain.PaymentIntent, attempt *dom
 		}
 		r.attempts[attempt.ID] = *attempt
 	}
+	p.Version = expectedVersion + 1
 	r.intents[p.ID] = p.Clone()
 	if event != nil {
 		r.addOutboxEventLocked(*event)
@@ -187,9 +202,18 @@ func (r *MemoryRepository) GetPaymentIntent(id string) (domain.PaymentIntent, er
 func (r *MemoryRepository) SavePaymentIntent(p domain.PaymentIntent) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, exists := r.intents[p.ID]; !exists {
+	current, exists := r.intents[p.ID]
+	if !exists {
 		return ErrNotFound
 	}
+	expectedVersion := p.Version
+	if expectedVersion < 1 {
+		expectedVersion = 1
+	}
+	if current.Version != expectedVersion {
+		return ErrConflict
+	}
+	p.Version = expectedVersion + 1
 	r.intents[p.ID] = p.Clone()
 	return nil
 }

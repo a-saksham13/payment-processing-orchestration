@@ -130,3 +130,46 @@ func TestOutboxExpiredLeaseCanBeReclaimedButOldWorkerCannotAcknowledge(t *testin
 		t.Fatalf("current lease owner failed to acknowledge: %v", err)
 	}
 }
+
+func TestSavePaymentStateRejectsStaleVersion(t *testing.T) {
+	repo := NewMemoryRepository()
+	now := time.Now().UTC()
+	intent := domain.PaymentIntent{
+		ID: "pi_versioned", Object: "payment_intent", CustomerID: "cus_test",
+		MerchantID: domain.DemoMerchantID, Amount: 1000, Currency: "INR",
+		Status: domain.StatusRequiresPaymentMethod, CaptureMethod: domain.CaptureAutomatic,
+		ConfirmationMethod: domain.ConfirmationAutomatic, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := repo.CreatePaymentIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	firstRead, err := repo.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRead, err := repo.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstRead.Version != 1 || staleRead.Version != 1 {
+		t.Fatalf("initial versions = %d and %d, want 1", firstRead.Version, staleRead.Version)
+	}
+
+	firstRead.Status = domain.StatusProcessing
+	if err := repo.SavePaymentState(firstRead, nil, nil); err != nil {
+		t.Fatalf("first SavePaymentState() error = %v", err)
+	}
+
+	staleRead.Status = domain.StatusCanceled
+	if err := repo.SavePaymentState(staleRead, nil, nil); err != ErrConflict {
+		t.Fatalf("stale SavePaymentState() error = %v, want ErrConflict", err)
+	}
+
+	stored, err := repo.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != domain.StatusProcessing || stored.Version != 2 {
+		t.Fatalf("stale update overwrote current state: status=%s version=%d", stored.Status, stored.Version)
+	}
+}

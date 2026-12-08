@@ -69,6 +69,9 @@ type NextAction struct {
 }
 
 type PaymentIntent struct {
+	// Version is an internal optimistic-concurrency token. It is deliberately
+	// omitted from the public API representation.
+	Version              int64               `json:"-"`
 	ID                   string              `json:"id"`
 	Object               string              `json:"object"`
 	CustomerID           string              `json:"customer_id"`

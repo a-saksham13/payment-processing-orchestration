@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/example/payrail/internal/domain"
@@ -20,7 +19,6 @@ type PaymentService struct {
 	processor        processor.PaymentProcessor
 	processingFeeBPS int64
 	now              func() time.Time
-	mu               sync.Mutex // Serializes this single-process learning implementation.
 }
 
 func NewPaymentService(repo store.Repository, paymentProcessor processor.PaymentProcessor, feeBPS ...int64) *PaymentService {
@@ -35,9 +33,6 @@ func NewPaymentService(repo store.Repository, paymentProcessor processor.Payment
 }
 
 func (s *PaymentService) CreatePaymentMethod(customerID string, methodType domain.PaymentMethodType, scenario domain.TestScenario) (domain.PaymentMethod, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	customerID = strings.TrimSpace(customerID)
 	if customerID == "" {
 		return domain.PaymentMethod{}, BadRequest("customer_id is required")
@@ -82,10 +77,8 @@ func (s *PaymentService) GetPaymentMethod(id string) (domain.PaymentMethod, erro
 }
 
 func (s *PaymentService) CreatePaymentIntent(amount int64, currency, customerID string, captureMethod domain.CaptureMethod, confirmationMethod domain.ConfirmationMethod) (domain.PaymentIntent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	intent := domain.PaymentIntent{
+		Version:            1,
 		ID:                 newID("pi"),
 		Object:             "payment_intent",
 		CustomerID:         strings.TrimSpace(customerID),
@@ -117,9 +110,6 @@ func (s *PaymentService) GetPaymentIntent(id string) (domain.PaymentIntent, erro
 }
 
 func (s *PaymentService) Confirm(ctx context.Context, intentID, paymentMethodID string) (domain.PaymentIntent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	intent, err := s.repo.GetPaymentIntent(intentID)
 	if err != nil {
 		return domain.PaymentIntent{}, MapStoreError(err, "payment intent")
@@ -188,9 +178,6 @@ func (s *PaymentService) Confirm(ctx context.Context, intentID, paymentMethodID 
 }
 
 func (s *PaymentService) CompleteAction(ctx context.Context, intentID string) (domain.PaymentIntent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	intent, err := s.repo.GetPaymentIntent(intentID)
 	if err != nil {
 		return domain.PaymentIntent{}, MapStoreError(err, "payment intent")
@@ -212,8 +199,9 @@ func (s *PaymentService) CompleteAction(ctx context.Context, intentID string) (d
 		return s.savePaymentState(intent, &attempt, "")
 	}
 	// Record the completed customer action before making another external call.
-	if err := s.repo.SavePaymentState(intent, &attempt, nil); err != nil {
-		return domain.PaymentIntent{}, Internal("could not persist completed authentication")
+	intent, err = s.savePaymentState(intent, &attempt, "")
+	if err != nil {
+		return domain.PaymentIntent{}, err
 	}
 	return s.authorize(ctx, intent, attempt, method)
 }
@@ -233,8 +221,10 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 	if previousStatus != domain.StatusProcessing {
 		eventType = "payment_intent.processing"
 	}
-	if _, err := s.savePaymentState(intent, &attempt, eventType); err != nil {
-		return domain.PaymentIntent{}, err
+	var saveErr error
+	intent, saveErr = s.savePaymentState(intent, &attempt, eventType)
+	if saveErr != nil {
+		return domain.PaymentIntent{}, saveErr
 	}
 
 	result, err := s.processor.Authorize(ctx, processor.AuthorizationRequest{
@@ -320,8 +310,10 @@ func (s *PaymentService) captureAuthorizedPayment(ctx context.Context, intent do
 	if previousStatus != domain.StatusProcessing {
 		eventType = "payment_intent.processing"
 	}
-	if _, err := s.savePaymentState(intent, &attempt, eventType); err != nil {
-		return domain.PaymentIntent{}, err
+	var saveErr error
+	intent, saveErr = s.savePaymentState(intent, &attempt, eventType)
+	if saveErr != nil {
+		return domain.PaymentIntent{}, saveErr
 	}
 
 	result, err := s.processor.Capture(ctx, processor.CaptureRequest{
@@ -362,9 +354,6 @@ func (s *PaymentService) completeCapturedPayment(intent domain.PaymentIntent, at
 // processor response was ambiguous. It returns resolved=false when the
 // processor has no authoritative result yet.
 func (s *PaymentService) ReconcileProcessingIntent(ctx context.Context, intentID string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	intent, err := s.repo.GetPaymentIntent(intentID)
 	if err != nil {
 		return false, MapStoreError(err, "payment intent")
@@ -454,9 +443,6 @@ func (s *PaymentService) ReconcileProcessingIntent(ctx context.Context, intentID
 }
 
 func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToCapture int64) (domain.PaymentIntent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	intent, err := s.repo.GetPaymentIntent(intentID)
 	if err != nil {
 		return domain.PaymentIntent{}, MapStoreError(err, "payment intent")
@@ -478,9 +464,6 @@ func (s *PaymentService) Capture(ctx context.Context, intentID string, amountToC
 }
 
 func (s *PaymentService) Cancel(intentID string) (domain.PaymentIntent, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	intent, err := s.repo.GetPaymentIntent(intentID)
 	if err != nil {
 		return domain.PaymentIntent{}, MapStoreError(err, "payment intent")
@@ -569,9 +552,11 @@ func calculateProcessingFee(amount, basisPoints int64) int64 {
 func (s *PaymentService) saveCapturedPaymentState(intent domain.PaymentIntent, attempt *domain.PaymentAttempt, eventType string, capture domain.Capture, journal domain.LedgerJournalEntry) (domain.PaymentIntent, error) {
 	intent.UpdatedAt = s.now().UTC()
 	event := s.newPaymentEvent(eventType, intent)
+	expectedVersion := normalizedPaymentVersion(intent.Version)
 	if err := s.repo.SaveCapturedPaymentState(intent, attempt, event, capture, journal); err != nil {
-		return domain.PaymentIntent{}, Internal("could not save captured payment and ledger journal")
+		return domain.PaymentIntent{}, MapStoreError(err, "payment intent capture")
 	}
+	intent.Version = expectedVersion + 1
 	return intent.Clone(), nil
 }
 
@@ -582,9 +567,11 @@ func (s *PaymentService) savePaymentState(intent domain.PaymentIntent, attempt *
 		created := s.newPaymentEvent(eventType, intent)
 		event = &created
 	}
+	expectedVersion := normalizedPaymentVersion(intent.Version)
 	if err := s.repo.SavePaymentState(intent, attempt, event); err != nil {
-		return domain.PaymentIntent{}, Internal("could not save payment state and event")
+		return domain.PaymentIntent{}, MapStoreError(err, "payment intent")
 	}
+	intent.Version = expectedVersion + 1
 	return intent.Clone(), nil
 }
 
@@ -611,6 +598,13 @@ func (s *PaymentService) newPaymentEvent(eventType string, intent domain.Payment
 		Payload: payload, Status: domain.OutboxPending,
 		AvailableAt: createdAt, CreatedAt: createdAt,
 	}
+}
+
+func normalizedPaymentVersion(version int64) int64 {
+	if version < 1 {
+		return 1
+	}
+	return version
 }
 
 func newID(prefix string) string {

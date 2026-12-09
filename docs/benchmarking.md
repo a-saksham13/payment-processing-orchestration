@@ -40,9 +40,10 @@ The tool reports:
 - API requests per second (create and confirm calls, including requests that fail);
 - end-to-end create-plus-confirm payment latency P50, P95 and P99 (computed from fully successful payments only);
 - minimum and maximum end-to-end latency for fully successful payments;
-- failed payment operations and one representative error.
+- failed payment operations and one representative error;
+- the measured duration, drain duration, and total wall-clock duration separately.
 
-Each invocation generates a cryptographically random run ID and includes it in customer identifiers and idempotency keys. Re-running the benchmark against the same in-memory API therefore does not replay a previous run's cached idempotency response.
+Each invocation generates a cryptographically random run ID and includes it in customer identifiers and idempotency keys. Re-running the benchmark against the same in-memory API therefore does not replay a previous run's cached idempotency response. Once a worker starts a PaymentIntent create/confirm pair, it uses a separate bounded workflow context; the measurement deadline stops new workflows but does not cancel a workflow between creation and confirmation. Throughput uses the measurement window, while drain time reports how long in-flight pairs took to finish afterward.
 
 The amount is expressed in the currency's minor unit. For INR, `49900` means ₹499.00. The benchmark uses the simulator's `success` scenario and automatic capture. It does not represent bank-network performance or a Stripe production environment.
 
@@ -85,6 +86,10 @@ A benchmark report is a measurement of this machine and this specific PayRail bu
 - The in-memory repository still uses its own mutex to protect Go maps. That mutex is a property of the in-memory data structure, not a multi-process lock.
 - The benchmark does not include webhook delivery latency in the payment request latency. Webhooks run asynchronously.
 - In-memory storage measures a different cost profile from PostgreSQL.
-- Reconciliation scans are not yet protected by a distributed claim lease. Multiple instances can inspect the same unresolved operation, so the real processor's idempotency contract remains important.
+- Reconciliation candidates become eligible after their persisted `reconcile_after` time and are claimed by a worker lease in PostgreSQL. The in-memory implementation mirrors this under a mutex. The two-minute lease is not renewed, so reconciliation handlers must remain bounded; the real processor's idempotency and lookup contract remains essential.
 
 Use measurements to identify bottlenecks and formulate the next experiment, not as a production capacity estimate.
+
+## Automated end-to-end runner
+
+The Windows PowerShell runner in `scripts/Invoke-PayRailE2E.ps1` validates the complete stack using disposable databases. It separates JSON report creation from the benchmark's zero-failure result, then waits up to 90 seconds for the transactional outbox's `pending` and `processing` counts to reach zero before taking the final snapshot. A non-empty backlog is an explicit failure, rather than being hidden by an immediate API shutdown.

@@ -126,8 +126,8 @@ func (r *PostgresRepository) CreatePaymentIntent(p domain.PaymentIntent) error {
 		id, object, customer_id, merchant_id, payment_method_id, amount, currency, status,
 		capture_method, confirmation_method, amount_capturable, pending_capture_amount, amount_received,
 		amount_refunded, amount_refund_pending, last_payment_error, next_action,
-		authorization_id, created_at, updated_at, canceled_at, authentication_done, active_attempt_id, version
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20,$21,$22,$23,$24)`,
+		authorization_id, created_at, updated_at, canceled_at, authentication_done, active_attempt_id, version, reconcile_after
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20,$21,$22,$23,$24,$25)`,
 		paymentIntentArgs(p)...)
 	return mapSQLError(err)
 }
@@ -144,8 +144,8 @@ func (r *PostgresRepository) CreatePaymentIntentWithEvent(p domain.PaymentIntent
 		id, object, customer_id, merchant_id, payment_method_id, amount, currency, status,
 		capture_method, confirmation_method, amount_capturable, pending_capture_amount, amount_received,
 		amount_refunded, amount_refund_pending, last_payment_error, next_action,
-		authorization_id, created_at, updated_at, canceled_at, authentication_done, active_attempt_id, version
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20,$21,$22,$23,$24)`, paymentIntentArgs(p)...); err != nil {
+		authorization_id, created_at, updated_at, canceled_at, authentication_done, active_attempt_id, version, reconcile_after
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,$18,$19,$20,$21,$22,$23,$24,$25)`, paymentIntentArgs(p)...); err != nil {
 		_ = tx.Rollback()
 		return mapSQLError(err)
 	}
@@ -163,7 +163,7 @@ func paymentIntentArgs(p domain.PaymentIntent) []any {
 		p.Currency, string(p.Status), string(p.CaptureMethod), string(p.ConfirmationMethod),
 		p.AmountCapturable, p.PendingCaptureAmount, p.AmountReceived, p.AmountRefunded, p.AmountRefundPending,
 		nullableJSON(lastError), nullableJSON(nextAction), nullableString(p.AuthorizationID),
-		p.CreatedAt, p.UpdatedAt, p.CanceledAt, p.AuthenticationDone, nullableString(p.ActiveAttemptID), paymentVersionOrInitial(p.Version)}
+		p.CreatedAt, p.UpdatedAt, p.CanceledAt, p.AuthenticationDone, nullableString(p.ActiveAttemptID), paymentVersionOrInitial(p.Version), effectiveReconcileAfter(p.ReconcileAfter)}
 }
 
 func nullableJSON(value []byte) any {
@@ -187,10 +187,17 @@ func paymentVersionOrInitial(version int64) int64 {
 	return version
 }
 
+func effectiveReconcileAfter(value time.Time) time.Time {
+	if value.IsZero() {
+		return time.Unix(0, 0).UTC()
+	}
+	return value.UTC()
+}
+
 const paymentIntentColumns = `id, object, customer_id, merchant_id, COALESCE(payment_method_id,''), amount,
 	currency, status, capture_method, confirmation_method, amount_capturable, pending_capture_amount,
 	amount_received, amount_refunded, amount_refund_pending, last_payment_error, next_action, COALESCE(authorization_id,''),
-	created_at, updated_at, canceled_at, authentication_done, COALESCE(active_attempt_id,''), version`
+	created_at, updated_at, canceled_at, authentication_done, COALESCE(active_attempt_id,''), version, reconcile_after`
 
 type rowScanner interface{ Scan(...any) error }
 
@@ -202,7 +209,7 @@ func scanPaymentIntent(row rowScanner) (domain.PaymentIntent, error) {
 	err := row.Scan(&p.ID, &p.Object, &p.CustomerID, &p.MerchantID, &p.PaymentMethodID, &p.Amount,
 		&p.Currency, &status, &captureMethod, &confirmationMethod, &p.AmountCapturable, &p.PendingCaptureAmount,
 		&p.AmountReceived, &p.AmountRefunded, &p.AmountRefundPending, &lastError, &nextAction,
-		&p.AuthorizationID, &p.CreatedAt, &p.UpdatedAt, &canceledAt, &p.AuthenticationDone, &p.ActiveAttemptID, &p.Version)
+		&p.AuthorizationID, &p.CreatedAt, &p.UpdatedAt, &canceledAt, &p.AuthenticationDone, &p.ActiveAttemptID, &p.Version, &p.ReconcileAfter)
 	if err != nil {
 		return domain.PaymentIntent{}, err
 	}
@@ -250,13 +257,13 @@ func updatePaymentIntent(executor sqlExecutor, p domain.PaymentIntent) error {
 		amount_received=$13, amount_refunded=$14, amount_refund_pending=$15,
 		last_payment_error=$16::jsonb, next_action=$17::jsonb,
 		authorization_id=$18, updated_at=$19, canceled_at=$20,
-		authentication_done=$21, active_attempt_id=$22, version=version+1
-		WHERE id=$1 AND version=$23`,
+		authentication_done=$21, active_attempt_id=$22, reconcile_after=$23, version=version+1
+		WHERE id=$1 AND version=$24`,
 		p.ID, p.Object, p.CustomerID, p.MerchantID, nullableString(p.PaymentMethodID), p.Amount,
 		p.Currency, string(p.Status), string(p.CaptureMethod), string(p.ConfirmationMethod),
 		p.AmountCapturable, p.PendingCaptureAmount, p.AmountReceived, p.AmountRefunded, p.AmountRefundPending,
 		nullableJSON(lastError), nullableJSON(nextAction), nullableString(p.AuthorizationID),
-		p.UpdatedAt, p.CanceledAt, p.AuthenticationDone, nullableString(p.ActiveAttemptID), paymentVersionOrInitial(p.Version))
+		p.UpdatedAt, p.CanceledAt, p.AuthenticationDone, nullableString(p.ActiveAttemptID), effectiveReconcileAfter(p.ReconcileAfter), paymentVersionOrInitial(p.Version))
 	if err != nil {
 		return mapSQLError(err)
 	}
@@ -433,16 +440,15 @@ func insertOutboxEvent(executor sqlExecutor, event domain.OutboxEvent) error {
 	return mapSQLError(err)
 }
 
-// ListProcessingPaymentIntents returns a bounded oldest-first reconciliation
-// scan. The worker uses a distributed lease of its own in a later refinement;
-// payment-state updates remain protected by service and repository invariants.
+// ListProcessingPaymentIntents is retained as a diagnostic read. The worker
+// uses ClaimProcessingPaymentIntents so eligibility and ownership are enforced
+// atomically by PostgreSQL.
 func (r *PostgresRepository) ListProcessingPaymentIntents(limit int) ([]domain.PaymentIntent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	rows, err := r.db.Query(`SELECT `+paymentIntentColumns+` FROM payment_intents
-		WHERE status=$1 ORDER BY updated_at ASC, id ASC LIMIT $2`,
-		string(domain.StatusProcessing), limit)
+		WHERE status=$1 ORDER BY updated_at ASC, id ASC LIMIT $2`, string(domain.StatusProcessing), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -456,6 +462,55 @@ func (r *PostgresRepository) ListProcessingPaymentIntents(limit int) ([]domain.P
 		result = append(result, intent)
 	}
 	return result, rows.Err()
+}
+
+// ClaimProcessingPaymentIntents atomically claims due PaymentIntents. The CTE
+// locks candidate rows with SKIP LOCKED, so concurrent worker instances never
+// receive the same active lease. A process crash is recoverable after expiry.
+func (r *PostgresRepository) ClaimProcessingPaymentIntents(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.PaymentIntent, error) {
+	if strings.TrimSpace(workerID) == "" || lease <= 0 {
+		return nil, ErrConflict
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	now = now.UTC()
+	rows, err := r.db.Query(`WITH claimable AS (
+		SELECT id AS claim_id FROM payment_intents
+		WHERE status=$1 AND reconcile_after <= $2
+		  AND (reconciliation_locked_until IS NULL OR reconciliation_locked_until <= $2)
+		ORDER BY reconcile_after ASC, updated_at ASC, id ASC
+		FOR UPDATE SKIP LOCKED
+		LIMIT $3
+	)
+	UPDATE payment_intents AS payment
+	SET reconciliation_locked_by=$4, reconciliation_locked_until=$5
+	FROM claimable
+	WHERE payment.id=claimable.claim_id
+	RETURNING `+paymentIntentColumns,
+		string(domain.StatusProcessing), now, limit, workerID, now.Add(lease))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]domain.PaymentIntent, 0)
+	for rows.Next() {
+		intent, scanErr := scanPaymentIntent(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		result = append(result, intent)
+	}
+	return result, rows.Err()
+}
+
+// ReleaseProcessingPaymentIntentClaim is owner-checked so an old worker cannot
+// release a lease that has already expired and been acquired by another worker.
+func (r *PostgresRepository) ReleaseProcessingPaymentIntentClaim(paymentIntentID, workerID string) error {
+	_, err := r.db.Exec(`UPDATE payment_intents
+		SET reconciliation_locked_by=NULL, reconciliation_locked_until=NULL
+		WHERE id=$1 AND reconciliation_locked_by=$2`, paymentIntentID, workerID)
+	return err
 }
 
 func (r *PostgresRepository) ListOutboxEvents(limit int) ([]domain.OutboxEvent, error) {

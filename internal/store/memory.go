@@ -29,10 +29,17 @@ type Repository interface {
 	ListAttempts(paymentIntentID string) ([]domain.PaymentAttempt, error)
 	ListOutboxEvents(limit int) ([]domain.OutboxEvent, error)
 	ListProcessingPaymentIntents(limit int) ([]domain.PaymentIntent, error)
+	ClaimProcessingPaymentIntents(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.PaymentIntent, error)
+	ReleaseProcessingPaymentIntentClaim(paymentIntentID, workerID string) error
 }
 
 // MemoryRepository is intentionally process-local. It is useful for learning
 // domain behaviour, but it is not durable and is not suitable for real money.
+type reconciliationClaim struct {
+	workerID    string
+	lockedUntil time.Time
+}
+
 type MemoryRepository struct {
 	mu                   sync.RWMutex
 	intents              map[string]domain.PaymentIntent
@@ -53,6 +60,7 @@ type MemoryRepository struct {
 	ledgerJournals       map[string]domain.LedgerJournalEntry
 	ledgerJournalOrder   []string
 	settlementBatches    map[string]domain.SettlementBatch
+	reconciliationClaims map[string]reconciliationClaim
 	payouts              map[string]domain.Payout
 }
 
@@ -66,22 +74,23 @@ type idempotencyRecord struct {
 
 func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{
-		intents:           make(map[string]domain.PaymentIntent),
-		methods:           make(map[string]domain.PaymentMethod),
-		attempts:          make(map[string]domain.PaymentAttempt),
-		attemptsByIntent:  make(map[string][]string),
-		idempotency:       make(map[string]idempotencyRecord),
-		outboxEvents:      make(map[string]domain.OutboxEvent),
-		webhookEndpoints:  make(map[string]domain.WebhookEndpoint),
-		webhookDeliveries: make(map[string]domain.WebhookDelivery),
-		webhookAttempts:   make(map[string][]domain.WebhookDeliveryAttempt),
-		captures:          make(map[string]domain.Capture),
-		capturesByIntent:  make(map[string]string),
-		refunds:           make(map[string]domain.Refund),
-		refundsByIntent:   make(map[string][]string),
-		ledgerJournals:    make(map[string]domain.LedgerJournalEntry),
-		settlementBatches: make(map[string]domain.SettlementBatch),
-		payouts:           make(map[string]domain.Payout),
+		intents:              make(map[string]domain.PaymentIntent),
+		methods:              make(map[string]domain.PaymentMethod),
+		attempts:             make(map[string]domain.PaymentAttempt),
+		attemptsByIntent:     make(map[string][]string),
+		idempotency:          make(map[string]idempotencyRecord),
+		outboxEvents:         make(map[string]domain.OutboxEvent),
+		webhookEndpoints:     make(map[string]domain.WebhookEndpoint),
+		webhookDeliveries:    make(map[string]domain.WebhookDelivery),
+		webhookAttempts:      make(map[string][]domain.WebhookDeliveryAttempt),
+		captures:             make(map[string]domain.Capture),
+		capturesByIntent:     make(map[string]string),
+		refunds:              make(map[string]domain.Refund),
+		refundsByIntent:      make(map[string][]string),
+		ledgerJournals:       make(map[string]domain.LedgerJournalEntry),
+		settlementBatches:    make(map[string]domain.SettlementBatch),
+		reconciliationClaims: make(map[string]reconciliationClaim),
+		payouts:              make(map[string]domain.Payout),
 	}
 }
 
@@ -307,6 +316,72 @@ func (r *MemoryRepository) ListProcessingPaymentIntents(limit int) ([]domain.Pay
 		result = result[:limit]
 	}
 	return result, nil
+}
+
+// ClaimProcessingPaymentIntents atomically leases only due processing
+// operations. The in-memory implementation mirrors PostgreSQL's claim
+// semantics so service tests exercise the same ownership rules.
+func (r *MemoryRepository) ClaimProcessingPaymentIntents(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.PaymentIntent, error) {
+	if strings.TrimSpace(workerID) == "" || lease <= 0 {
+		return nil, ErrConflict
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	now = now.UTC()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	candidates := make([]domain.PaymentIntent, 0)
+	for _, intent := range r.intents {
+		if intent.Status != domain.StatusProcessing {
+			continue
+		}
+		if !intent.ReconcileAfter.IsZero() && intent.ReconcileAfter.After(now) {
+			continue
+		}
+		claim, claimed := r.reconciliationClaims[intent.ID]
+		if claimed && claim.lockedUntil.After(now) {
+			continue
+		}
+		candidates = append(candidates, intent.Clone())
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		left, right := candidates[i], candidates[j]
+		if !left.ReconcileAfter.Equal(right.ReconcileAfter) {
+			if left.ReconcileAfter.IsZero() {
+				return true
+			}
+			if right.ReconcileAfter.IsZero() {
+				return false
+			}
+			return left.ReconcileAfter.Before(right.ReconcileAfter)
+		}
+		if left.UpdatedAt.Equal(right.UpdatedAt) {
+			return left.ID < right.ID
+		}
+		return left.UpdatedAt.Before(right.UpdatedAt)
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+	claimed := make([]domain.PaymentIntent, 0, len(candidates))
+	for _, intent := range candidates {
+		r.reconciliationClaims[intent.ID] = reconciliationClaim{workerID: workerID, lockedUntil: now.Add(lease)}
+		claimed = append(claimed, intent)
+	}
+	return claimed, nil
+}
+
+// ReleaseProcessingPaymentIntentClaim releases a lease only when it is still
+// owned by the caller. An expired/reclaimed lease is left untouched.
+func (r *MemoryRepository) ReleaseProcessingPaymentIntentClaim(paymentIntentID, workerID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	claim, exists := r.reconciliationClaims[paymentIntentID]
+	if exists && claim.workerID == workerID {
+		delete(r.reconciliationClaims, paymentIntentID)
+	}
+	return nil
 }
 
 func (r *MemoryRepository) ListOutboxEvents(limit int) ([]domain.OutboxEvent, error) {

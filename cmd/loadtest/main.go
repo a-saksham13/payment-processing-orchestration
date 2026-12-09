@@ -56,7 +56,9 @@ type report struct {
 	CPUs                  int       `json:"cpus"`
 	Concurrency           int       `json:"concurrency"`
 	ConfiguredDuration    string    `json:"configured_duration"`
-	ActualDurationSeconds float64   `json:"actual_duration_seconds"`
+	ActualDurationSeconds float64   `json:"actual_duration_seconds"` // Measurement window, excluding drain.
+	DrainDurationSeconds  float64   `json:"drain_duration_seconds"`
+	TotalElapsedSeconds   float64   `json:"total_elapsed_seconds"`
 	AmountMinor           int64     `json:"amount_minor"`
 	Currency              string    `json:"currency"`
 	SuccessfulPayments    int       `json:"successful_payments"`
@@ -121,6 +123,11 @@ func main() {
 	runContext, cancel = context.WithTimeout(context.Background(), cfg.duration)
 	close(start)
 
+	// Stop scheduling new payments exactly at the measurement deadline, but
+	// let each payment workflow already in progress finish with its own bounded
+	// context before gathering the final results.
+	<-runContext.Done()
+	measurementElapsed := time.Since(started)
 	combined := workerResult{}
 	for i := 0; i < cfg.concurrency; i++ {
 		result := <-results
@@ -132,12 +139,16 @@ func main() {
 		}
 	}
 	cancel()
-	elapsed := time.Since(started)
-	if elapsed <= 0 {
-		elapsed = cfg.duration
+	totalElapsed := time.Since(started)
+	if measurementElapsed <= 0 {
+		measurementElapsed = cfg.duration
+	}
+	drainElapsed := totalElapsed - measurementElapsed
+	if drainElapsed < 0 {
+		drainElapsed = 0
 	}
 
-	generated := buildReport(runID, cfg, combined, elapsed)
+	generated := buildReport(runID, cfg, combined, measurementElapsed, drainElapsed, totalElapsed)
 	printReport(generated)
 	if cfg.jsonOutput != "" {
 		if err := writeJSON(cfg.jsonOutput, generated); err != nil {
@@ -218,6 +229,11 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 		}
 		started := time.Now()
 		prefix := fmt.Sprintf("loadtest-%s-w%d-%d", runID, workerID, sequence)
+		// The measurement context is used only to decide whether another
+		// workflow may begin. Once started, create + confirm use an independent
+		// deadline so cancellation at the measurement boundary cannot strand
+		// a PaymentIntent between the two API calls.
+		workflowCtx, cancelWorkflow := context.WithTimeout(context.Background(), 2*cfg.timeout)
 
 		var intent paymentIntentResponse
 		createBody := map[string]any{
@@ -228,10 +244,8 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 			"confirmation_method": "automatic",
 		}
 		result.requests++
-		if err := c.postJSON(ctx, "/v1/payment_intents", prefix+"-create", createBody, &intent); err != nil {
-			if ctx.Err() != nil {
-				return result
-			}
+		if err := c.postJSON(workflowCtx, "/v1/payment_intents", prefix+"-create", createBody, &intent); err != nil {
+			cancelWorkflow()
 			result.errors++
 			if result.sample == "" {
 				result.sample = err.Error()
@@ -239,6 +253,7 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 			continue
 		}
 		if intent.ID == "" {
+			cancelWorkflow()
 			result.errors++
 			if result.sample == "" {
 				result.sample = "create PaymentIntent response did not contain an id"
@@ -250,10 +265,8 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 		confirmBody := map[string]string{"payment_method_id": paymentMethodID}
 		result.requests++
 		path := "/v1/payment_intents/" + intent.ID + "/confirm"
-		if err := c.postJSON(ctx, path, prefix+"-confirm", confirmBody, &confirmed); err != nil {
-			if ctx.Err() != nil {
-				return result
-			}
+		if err := c.postJSON(workflowCtx, path, prefix+"-confirm", confirmBody, &confirmed); err != nil {
+			cancelWorkflow()
 			result.errors++
 			if result.sample == "" {
 				result.sample = err.Error()
@@ -261,12 +274,14 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 			continue
 		}
 		if confirmed.Status != "succeeded" {
+			cancelWorkflow()
 			result.errors++
 			if result.sample == "" {
 				result.sample = fmt.Sprintf("payment %s ended in status %q", intent.ID, confirmed.Status)
 			}
 			continue
 		}
+		cancelWorkflow()
 		result.latencies = append(result.latencies, time.Since(started))
 	}
 }
@@ -304,18 +319,19 @@ func (c *client) postJSON(ctx context.Context, path, idempotencyKey string, body
 	return nil
 }
 
-func buildReport(runID string, cfg config, result workerResult, elapsed time.Duration) report {
+func buildReport(runID string, cfg config, result workerResult, measurementElapsed, drainElapsed, totalElapsed time.Duration) report {
 	latencies := append([]time.Duration(nil), result.latencies...)
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
 	successful := len(latencies)
-	seconds := elapsed.Seconds()
+	seconds := measurementElapsed.Seconds()
 	if seconds <= 0 {
 		seconds = 1
 	}
 	out := report{
 		RunID: runID, BaseURL: cfg.baseURL, GoVersion: runtime.Version(), CPUs: runtime.NumCPU(),
 		Concurrency: cfg.concurrency, ConfiguredDuration: cfg.duration.String(),
-		ActualDurationSeconds: seconds, AmountMinor: cfg.amount,
+		ActualDurationSeconds: seconds, DrainDurationSeconds: drainElapsed.Seconds(),
+		TotalElapsedSeconds: totalElapsed.Seconds(), AmountMinor: cfg.amount,
 		Currency: strings.ToUpper(cfg.currency), SuccessfulPayments: successful,
 		FailedPayments: result.errors, HTTPRequests: result.requests,
 		PaymentsPerSecond:     float64(successful) / seconds,
@@ -352,7 +368,7 @@ func printReport(r report) {
 	fmt.Printf("Target:                 %s\n", r.BaseURL)
 	fmt.Printf("Go / CPUs:              %s / %d\n", r.GoVersion, r.CPUs)
 	fmt.Printf("Concurrency:            %d\n", r.Concurrency)
-	fmt.Printf("Duration:               %s (actual %.2fs)\n", r.ConfiguredDuration, r.ActualDurationSeconds)
+	fmt.Printf("Duration:               %s (measured %.2fs; drain %.2fs; total %.2fs)\n", r.ConfiguredDuration, r.ActualDurationSeconds, r.DrainDurationSeconds, r.TotalElapsedSeconds)
 	fmt.Printf("Amount:                 %d %s minor units\n", r.AmountMinor, r.Currency)
 	fmt.Printf("Successful payments:    %d\n", r.SuccessfulPayments)
 	fmt.Printf("Failed payments:        %d\n", r.FailedPayments)

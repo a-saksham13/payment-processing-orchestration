@@ -92,6 +92,7 @@ type PaymentIntent struct {
 	AuthorizationID      string              `json:"authorization_id,omitempty"`
 	CreatedAt            time.Time           `json:"created_at"`
 	UpdatedAt            time.Time           `json:"updated_at"`
+	ReconcileAfter       time.Time           `json:"-"`
 	CanceledAt           *time.Time          `json:"canceled_at,omitempty"`
 	AuthenticationDone   bool                `json:"-"`
 	ActiveAttemptID      string              `json:"-"`

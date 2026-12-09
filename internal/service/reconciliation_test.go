@@ -412,3 +412,45 @@ func TestConcurrentReconciliationAcrossServiceInstancesCreatesOneCapture(t *test
 		t.Fatalf("capture journal count=%d, want 1", captureJournals)
 	}
 }
+
+func TestReconciliationSkipsProcessingOperationUntilEligible(t *testing.T) {
+	repo := store.NewMemoryRepository()
+	proc := processor.NewSimulatedProcessor()
+	payments := NewPaymentService(repo, proc)
+	financial := NewFinancialService(repo, proc)
+	reconciler := NewReconciliationService(repo, payments, financial)
+	intent, method := createIntentAndMethod(t, payments, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioAmbiguous)
+	pending, err := payments.Confirm(context.Background(), intent.ID, method.ID)
+	if err != nil || pending.Status != domain.StatusProcessing {
+		t.Fatalf("setup confirmation = status %q, error %v", pending.Status, err)
+	}
+
+	future := time.Now().UTC().Add(time.Minute)
+	pending.ReconcileAfter = future
+	if err := repo.SavePaymentIntent(pending); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = payments.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := reconciler.ReconcileOnce(context.Background(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.PaymentsChecked != 0 {
+		t.Fatalf("checked %d payments before reconcile_after", stats.PaymentsChecked)
+	}
+
+	pending.ReconcileAfter = time.Now().UTC().Add(-time.Second)
+	if err := repo.SavePaymentIntent(pending); err != nil {
+		t.Fatal(err)
+	}
+	stats, err = reconciler.ReconcileOnce(context.Background(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.PaymentsChecked != 1 || stats.PaymentsResolved != 1 {
+		t.Fatalf("eligible payment was not reconciled: %#v", stats)
+	}
+}

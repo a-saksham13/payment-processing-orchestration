@@ -39,6 +39,8 @@ A payment-processing backend project that models a PaymentIntent-style lifecycle
 - Inject one-shot response-loss failures after the simulated processor records successful operations.
 - Expose bounded-cardinality Prometheus text metrics for API requests, webhook delivery, worker failures, and reconciliation.
 - Run reconciliation as a separate background loop alongside webhook fan-out and delivery.
+- Persist a reconciliation eligibility time before each processor call, so active API operations are not immediately picked up by background recovery.
+- Claim eligible PostgreSQL reconciliation candidates with expiring owner leases and `FOR UPDATE SKIP LOCKED`, preventing multiple worker instances from claiming the same operation.
 - Use a `PaymentIntent.version` compare-and-swap check in repository updates so stale writes from separate service instances are rejected.
 - Exercise cross-instance confirmation, reconciliation, and refund races with deterministic concurrency tests.
 - Run an external-client-style HTTP load test with configurable duration/concurrency and P50/P95/P99 latency reporting.
@@ -47,7 +49,6 @@ A payment-processing backend project that models a PaymentIntent-style lifecycle
 ## Not implemented yet
 
 - Integration with a real processor's idempotency and lookup APIs. The simulated processor retains operation results only in process memory, so this reconciliation exercise models a lost response while the process remains alive, not recovery across a PayRail/simulator restart.
-- A distributed lease/claim protocol for reconciliation candidates. Multiple instances can perform redundant lookups or idempotent re-submissions for the same unresolved operation; optimistic PaymentIntent revisions protect local finalization.
 - Authentication/authorization for merchant-facing APIs, encrypted webhook-secret storage, and comprehensive production-grade SSRF controls. This project is a local learning simulator and must not be exposed as an untrusted public service.
 - Real Stripe API integration or actual payment-method collection.
 - Disputes, chargebacks, reserves, payout failures, multicapture, and asynchronous payment methods.
@@ -108,6 +109,73 @@ Check health:
 curl http://localhost:8080/healthz
 ```
 
+## One-command manual end-to-end test (Windows)
+
+The repository includes `scripts/Invoke-PayRailE2E.ps1`. It automates the local checks that would otherwise require many manual API calls: PostgreSQL startup and migrations, API idempotency, payment lifecycle variants, capture/refund/ledger/settlement/payout, signed webhooks, retry/dead-letter/replay, processor response-loss reconciliation, PostgreSQL persistence across an API restart, ledger SQL invariants, metrics capture, and a small HTTP load-test sweep.
+
+### Requirements
+
+- Windows PowerShell 5.1 or PowerShell 7 (PowerShell 7 is recommended).
+- Go 1.23 or later, available on `PATH`.
+- Docker Desktop running, with Docker Compose available.
+- The first run needs access to the Go module proxy so `go mod tidy` can download the PostgreSQL driver and create `go.sum`.
+- Local TCP port 5432 must be available for the Compose PostgreSQL service. The script chooses free local ports for PayRail and the sample webhook receivers.
+
+### Run everything
+
+Open PowerShell in the extracted project directory and run:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\scripts\Invoke-PayRailE2E.ps1
+```
+
+Or, from PowerShell 7:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Invoke-PayRailE2E.ps1
+```
+
+The script builds the PostgreSQL-enabled API, receiver, and load-test tool; starts only the Compose `postgres` service; creates two uniquely named databases (one for the E2E run and one for the PostgreSQL integration test); runs Go checks; starts PayRail and local webhook receivers; runs the end-to-end scenarios; captures application/receiver logs, HTTP request/response transcript, Prometheus metrics, database inspections, and benchmark JSON; then creates one results ZIP.
+
+### Output to upload
+
+At the end, the script prints a path similar to:
+
+```text
+test-results\PayRail-E2E-Results-20261209-123456-789.zip
+```
+
+**Upload that ZIP to the PayRail conversation.** It contains `summary.md` and `summary.json` with pass/fail results, plus the logs and raw evidence needed to investigate failures. Generated webhook signing secrets are redacted from the HTTP transcript. The test data is synthetic.
+
+### Useful options
+
+```powershell
+# Faster run: skip the Go test suite and the benchmark sweep
+.\scripts\Invoke-PayRailE2E.ps1 -SkipUnitTests -SkipBenchmarks
+
+# Run a 10-second benchmark at 1, 5, 10 and 25 workers
+.\scripts\Invoke-PayRailE2E.ps1 -BenchmarkDurationSeconds 10 -BenchmarkConcurrency 1,5,10,25
+
+# Remove only the two uniquely named test databases at the end
+.\scripts\Invoke-PayRailE2E.ps1 -DropTestDatabases
+
+# Also stop the Compose PostgreSQL container after the run (the volume is retained)
+.\scripts\Invoke-PayRailE2E.ps1 -StopPostgresWhenDone
+```
+
+### Safety and cleanup
+
+- The script does **not** use `docker compose down -v` and does not remove the existing Compose volume.
+- By default, it leaves PostgreSQL running and retains the two uniquely named test databases so you can inspect them after the run.
+- Use `-DropTestDatabases` to delete only those two named databases after the evidence has been captured.
+- Use `-StopPostgresWhenDone` to stop the PostgreSQL container without deleting its volume.
+- The script starts PayRail on loopback and enables the local fault-injection endpoint only for this isolated test process. It does not expose PayRail on the network.
+- It never uses real cards, customer data, Stripe credentials, or real money.
+- If a stage fails, the script records the failure, continues with other stages where possible, writes the available evidence bundle, and exits with code 1. Upload the ZIP even for a partial run.
+
+For the complete scenario list and implementation boundaries, see `scripts/README.md`.
+
 ## Idempotency keys
 
 Every POST endpoint accepts an optional `Idempotency-Key` header. Clients should send a unique key for each logical mutation and reuse that same key when retrying the exact same request after a network failure.
@@ -146,7 +214,11 @@ In PostgreSQL mode, the key, request fingerprint, in-progress marker, and cached
 
 ## Reliability, reconciliation, metrics, and failure injection
 
-PayRail runs a reconciliation loop alongside the webhook worker. It scans bounded sets of `processing` PaymentIntents and `pending` refunds. For each candidate it queries the processor adapter using the same stable operation key used when the operation was first submitted:
+PayRail runs a reconciliation loop alongside the webhook worker. It claims bounded sets of eligible `processing` PaymentIntents and scans `pending` refunds. Each processing PaymentIntent stores `reconcile_after`: a request first commits its pre-processor operation record with a 30-second grace period, keeping the worker away from a normally active API request. If the processor call returns an ambiguous result, the request has finished, so the record becomes immediately eligible for lookup. Repeated lookup/retry errors move eligibility five seconds into the future.
+
+Eligible PostgreSQL PaymentIntents are claimed atomically with `FOR UPDATE SKIP LOCKED` and an owner/expiry lease. The claim and payment state are separate: `reconcile_after` determines when work may begin, while the lease determines which worker owns it. Claims are released after a pass; a crashed worker's lease expires and allows recovery. The in-memory repository mirrors this behaviour under its mutex for tests.
+
+For each eligible candidate the worker queries the processor adapter using the same stable operation key used when the operation was first submitted:
 
 - Authorization: the PaymentAttempt ID.
 - Capture: `<payment_intent_id>/capture/1`.
@@ -173,7 +245,7 @@ Configuration:
 - `RECONCILIATION_BATCH_SIZE` (default `100`)
 - `PAYRAIL_ENABLE_FAULT_INJECTION` (default `false`, loopback-only)
 
-The simulator's operation lookup cache is process-local. In a real PSP integration, lookup/idempotency records would be held by the external processor and would survive restarts. Multi-instance reconciliation candidate leasing and production alerting remain future work. PaymentIntent writes use an optimistic `version` compare-and-swap check, introduced by migration `006_payment_intent_versions.sql`; reconciliation scans may still select the same candidate on multiple instances, but stable processor keys and version checks prevent duplicate local finalization. A `processing` PaymentIntent and `pending_capture_amount` record the operation before the processor call; migration `005_pending_capture_recovery.sql` stores the exact amount needed to replay an uncertain partial capture.
+The simulator's operation lookup cache is process-local. In a real PSP integration, lookup/idempotency records would be held by the external processor and would survive restarts. Production alerting and lease-renewal for unusually long reconciliation handlers remain future work. PaymentIntent writes use an optimistic `version` compare-and-swap check, introduced by migration `006_payment_intent_versions.sql`. Migration `007_reconciliation_claims.sql` adds the persisted eligibility timestamp and worker lease columns/indexes. A `processing` PaymentIntent and `pending_capture_amount` record the operation before the processor call; migration `005_pending_capture_recovery.sql` stores the exact amount needed to replay an uncertain partial capture.
 
 ## Transactional outbox
 
@@ -460,7 +532,7 @@ payrail/
 - PostgreSQL transactions make local PaymentIntent/PaymentAttempt/outbox writes atomic. PaymentIntent mutations use optimistic concurrency: updates match the previously read `version` and increment it, so stale writers receive a conflict across separate PayRail instances.
 - PostgreSQL idempotency reservations are shared across instances, but the payment operation and cached HTTP response are not yet one atomic unit. A crash in that gap leaves a durable in-progress key that blocks duplicate execution until operational recovery.
 - Outbox fan-out and webhook deliveries are separate stages. Both use leases; delivery retries are at-least-once and consumers must deduplicate event IDs.
-- Reconciliation candidate scans are bounded but not yet protected by a dedicated distributed lease. Multiple instances may inspect the same unresolved operation; stable processor idempotency keys and optimistic local state updates prevent duplicate local completion, but may cause redundant processor lookups.
+- Reconciliation workers claim eligible PostgreSQL PaymentIntents using `FOR UPDATE SKIP LOCKED` and two-minute owner/expiry leases. The persisted `reconcile_after` timestamp prevents fresh API operations from being immediately reconciled; claims are not renewed for unusually long handlers.
 
 ## Development commands
 
@@ -486,7 +558,7 @@ See [`docs/benchmarking.md`](docs/benchmarking.md) for concurrency sweeps, the e
 
 The financial core uses one simulated merchant account, `merch_demo`, so you can inspect the accounting without introducing authentication or multi-tenant authorization yet. All amounts are integer minor units. For example, `49900` means INR 499.00.
 
-The simulated processing fee defaults to 290 basis points (2.90%) and is an educational assumption only. It is not Stripe pricing, a card-network fee schedule, or a quote for any real payment method. Set `PROCESSING_FEE_BPS=0` to disable it, or choose another integer from `0` to `10000`.
+The simulated processing fee defaults to 290 basis points (2.90%). Set `PROCESSING_FEE_BPS=0` to disable it, or choose another integer from `0` to `10000`.
 
 A successful capture creates a `captures` row and an append-only double-entry journal in the same database transaction as the PaymentIntent update and `payment_intent.succeeded` outbox event. With the default fee, a captured INR 499.00 payment is posted as:
 

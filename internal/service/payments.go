@@ -14,6 +14,14 @@ import (
 	"github.com/example/payrail/internal/store"
 )
 
+const (
+	// A processor operation persisted before the network call is not eligible
+	// for recovery until this grace period expires. It prevents the reconciler
+	// from racing the live API request while still recovering crashed requests.
+	processorOperationGrace  = 30 * time.Second
+	reconciliationRetryDelay = 5 * time.Second
+)
+
 type PaymentService struct {
 	repo             store.Repository
 	processor        processor.PaymentProcessor
@@ -215,6 +223,7 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 	intent.PendingCaptureAmount = 0
 	intent.NextAction = nil
 	intent.UpdatedAt = s.now().UTC()
+	intent.ReconcileAfter = intent.UpdatedAt.Add(processorOperationGrace)
 	attempt.Status = domain.AttemptPending
 	attempt.UpdatedAt = intent.UpdatedAt
 	eventType := ""
@@ -239,6 +248,7 @@ func (s *PaymentService) authorize(ctx context.Context, intent domain.PaymentInt
 		// The initial processing record already exists. Update the attempt's
 		// outcome to unknown without creating a duplicate processing event.
 		intent.UpdatedAt = s.now().UTC()
+		intent.ReconcileAfter = intent.UpdatedAt
 		attempt.Status = domain.AttemptOutcomeUnknown
 		attempt.ProcessorReference = result.ProcessorReference
 		attempt.UpdatedAt = intent.UpdatedAt
@@ -262,11 +272,13 @@ func (s *PaymentService) applyAuthorizationResult(ctx context.Context, intent do
 	switch result.Outcome {
 	case processor.OutcomeRequiresAction:
 		intent.Status = domain.StatusRequiresAction
+		intent.ReconcileAfter = time.Time{}
 		intent.NextAction = &domain.NextAction{Type: "simulated_3ds", Description: "Complete the simulated card authentication to continue."}
 		attempt.Status = domain.AttemptRequiresAction
 		return s.savePaymentState(intent, &attempt, "payment_intent.requires_action")
 	case processor.OutcomeDeclined:
 		intent.Status = domain.StatusRequiresPaymentMethod
+		intent.ReconcileAfter = time.Time{}
 		intent.LastPaymentError = &domain.PaymentError{Code: result.FailureCode, Message: result.FailureMessage}
 		intent.AuthenticationDone = false
 		intent.ActiveAttemptID = ""
@@ -277,6 +289,7 @@ func (s *PaymentService) applyAuthorizationResult(ctx context.Context, intent do
 		return s.savePaymentState(intent, &attempt, "payment_intent.payment_failed")
 	case processor.OutcomeUnknown:
 		intent.Status = domain.StatusProcessing
+		intent.ReconcileAfter = intent.UpdatedAt
 		attempt.Status = domain.AttemptOutcomeUnknown
 		attempt.ProcessorReference = result.ProcessorReference
 		return s.savePaymentState(intent, &attempt, "")
@@ -287,6 +300,7 @@ func (s *PaymentService) applyAuthorizationResult(ctx context.Context, intent do
 		attempt.Status = domain.AttemptAuthorized
 		if intent.CaptureMethod == domain.CaptureManual {
 			intent.Status = domain.StatusRequiresCapture
+			intent.ReconcileAfter = time.Time{}
 			intent.PendingCaptureAmount = 0
 			return s.savePaymentState(intent, &attempt, "payment_intent.amount_capturable_updated")
 		}
@@ -304,6 +318,7 @@ func (s *PaymentService) captureAuthorizedPayment(ctx context.Context, intent do
 	intent.Status = domain.StatusProcessing
 	intent.PendingCaptureAmount = amount
 	intent.UpdatedAt = s.now().UTC()
+	intent.ReconcileAfter = intent.UpdatedAt.Add(processorOperationGrace)
 	attempt.Status = domain.AttemptAuthorized
 	attempt.UpdatedAt = intent.UpdatedAt
 	eventType := ""
@@ -325,6 +340,7 @@ func (s *PaymentService) captureAuthorizedPayment(ctx context.Context, intent do
 	})
 	if err != nil {
 		intent.UpdatedAt = s.now().UTC()
+		intent.ReconcileAfter = intent.UpdatedAt
 		attempt.Status = domain.AttemptOutcomeUnknown
 		attempt.UpdatedAt = intent.UpdatedAt
 		updated, saveErr := s.savePaymentState(intent, &attempt, "")
@@ -343,6 +359,7 @@ func (s *PaymentService) completeCapturedPayment(intent domain.PaymentIntent, at
 	intent.AmountCapturable = 0
 	intent.PendingCaptureAmount = 0
 	intent.UpdatedAt = now
+	intent.ReconcileAfter = time.Time{}
 	attempt.Status = domain.AttemptCaptured
 	attempt.ProcessorReference = result.ProcessorReference
 	attempt.UpdatedAt = now
@@ -369,6 +386,11 @@ func (s *PaymentService) ReconcileProcessingIntent(ctx context.Context, intentID
 	if intent.AuthorizationID == "" {
 		lookup, lookupErr := s.processor.LookupAuthorization(ctx, attempt.ID)
 		if lookupErr != nil {
+			intent.ReconcileAfter = s.now().UTC().Add(reconciliationRetryDelay)
+			intent.UpdatedAt = s.now().UTC()
+			if _, saveErr := s.savePaymentState(intent, nil, ""); saveErr != nil {
+				return false, saveErr
+			}
 			return false, Internal("could not look up processor authorization")
 		}
 		result := lookup.Result
@@ -382,8 +404,10 @@ func (s *PaymentService) ReconcileProcessingIntent(ctx context.Context, intentID
 				Currency: intent.Currency, Authenticated: intent.AuthenticationDone,
 			})
 			if err != nil {
+				intent.UpdatedAt = s.now().UTC()
+				intent.ReconcileAfter = intent.UpdatedAt.Add(reconciliationRetryDelay)
 				attempt.Status = domain.AttemptOutcomeUnknown
-				attempt.UpdatedAt = s.now().UTC()
+				attempt.UpdatedAt = intent.UpdatedAt
 				if _, saveErr := s.savePaymentState(intent, &attempt, ""); saveErr != nil {
 					return false, saveErr
 				}
@@ -414,6 +438,11 @@ func (s *PaymentService) ReconcileProcessingIntent(ctx context.Context, intentID
 
 	lookup, lookupErr := s.processor.LookupCapture(ctx, intent.ID+"/capture/1")
 	if lookupErr != nil {
+		intent.UpdatedAt = s.now().UTC()
+		intent.ReconcileAfter = intent.UpdatedAt.Add(reconciliationRetryDelay)
+		if _, saveErr := s.savePaymentState(intent, nil, ""); saveErr != nil {
+			return false, saveErr
+		}
 		return false, Internal("could not look up processor capture")
 	}
 	var captureResult processor.CaptureResult
@@ -430,8 +459,10 @@ func (s *PaymentService) ReconcileProcessingIntent(ctx context.Context, intentID
 			AuthorizationID: intent.AuthorizationID, Amount: amount, Currency: intent.Currency,
 		})
 		if err != nil {
+			intent.UpdatedAt = s.now().UTC()
+			intent.ReconcileAfter = intent.UpdatedAt.Add(reconciliationRetryDelay)
 			attempt.Status = domain.AttemptOutcomeUnknown
-			attempt.UpdatedAt = s.now().UTC()
+			attempt.UpdatedAt = intent.UpdatedAt
 			if _, saveErr := s.savePaymentState(intent, &attempt, ""); saveErr != nil {
 				return false, saveErr
 			}

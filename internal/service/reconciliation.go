@@ -3,8 +3,13 @@ package service
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/example/payrail/internal/store"
+)
+
+const (
+	reconciliationLeaseDuration = 2 * time.Minute
 )
 
 // ReconciliationStats summarizes one bounded reconciliation pass.
@@ -40,25 +45,31 @@ func (s *ReconciliationService) ReconcileOnce(ctx context.Context, limit int) (R
 	stats := ReconciliationStats{}
 	var firstErr error
 
-	intents, err := s.repo.ListProcessingPaymentIntents(limit)
+	workerID := newID("recon")
+	intents, err := s.repo.ClaimProcessingPaymentIntents(workerID, limit, reconciliationLeaseDuration, time.Now().UTC())
 	if err != nil {
-		return stats, fmt.Errorf("list processing payment intents: %w", err)
+		return stats, fmt.Errorf("claim processing payment intents: %w", err)
 	}
-	for _, intent := range intents {
+	for index, intent := range intents {
 		if err := ctx.Err(); err != nil {
+			for _, remaining := range intents[index:] {
+				_ = s.repo.ReleaseProcessingPaymentIntentClaim(remaining.ID, workerID)
+			}
 			return stats, err
 		}
 		stats.PaymentsChecked++
 		resolved, reconcileErr := s.payments.ReconcileProcessingIntent(ctx, intent.ID)
+		releaseErr := s.repo.ReleaseProcessingPaymentIntentClaim(intent.ID, workerID)
 		if reconcileErr != nil {
 			stats.PaymentsFailed++
 			if firstErr == nil {
 				firstErr = fmt.Errorf("reconcile payment intent %s: %w", intent.ID, reconcileErr)
 			}
-			continue
-		}
-		if resolved {
+		} else if resolved {
 			stats.PaymentsResolved++
+		}
+		if releaseErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("release reconciliation claim for payment intent %s: %w", intent.ID, releaseErr)
 		}
 	}
 

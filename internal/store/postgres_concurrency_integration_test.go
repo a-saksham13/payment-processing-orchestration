@@ -120,3 +120,67 @@ func TestPostgresPaymentIntentOptimisticConcurrency(t *testing.T) {
 		t.Fatalf("failed transaction partially updated PaymentIntent: status=%s version=%d", storedAfterRollback.Status, storedAfterRollback.Version)
 	}
 }
+
+// TestPostgresReconciliationClaimsAreExclusive verifies that two repository
+// instances cannot claim the same eligible processing PaymentIntent.
+func TestPostgresReconciliationClaimsAreExclusive(t *testing.T) {
+	databaseURL := os.Getenv("PAYRAIL_TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("set PAYRAIL_TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	repoA, err := OpenPostgresRepository(ctx, databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoB, err := OpenPostgresRepository(ctx, databaseURL)
+	if err != nil {
+		_ = repoA.Close()
+		t.Fatal(err)
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	intentID := "pi_reconcile_claim_it_" + suffix
+	now := time.Now().UTC().Add(-time.Minute)
+	defer func() {
+		_, _ = repoA.db.Exec(`DELETE FROM payment_intents WHERE id=$1`, intentID)
+		_ = repoB.Close()
+		_ = repoA.Close()
+	}()
+	intent := domain.PaymentIntent{
+		Version: 1, ID: intentID, Object: "payment_intent", CustomerID: "cus_reconcile_claim_it",
+		MerchantID: domain.DemoMerchantID, Amount: 1000, Currency: "INR",
+		Status: domain.StatusProcessing, CaptureMethod: domain.CaptureAutomatic,
+		ConfirmationMethod: domain.ConfirmationAutomatic, CreatedAt: now, UpdatedAt: now,
+		ReconcileAfter: now,
+	}
+	if err := repoA.CreatePaymentIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+
+	claimedA, err := repoA.ClaimProcessingPaymentIntents("worker-a", 10, time.Minute, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimedA) != 1 || claimedA[0].ID != intentID {
+		t.Fatalf("repoA claim = %#v, want payment %s", claimedA, intentID)
+	}
+	claimedB, err := repoB.ClaimProcessingPaymentIntents("worker-b", 10, time.Minute, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimedB) != 0 {
+		t.Fatalf("repoB also claimed active lease: %#v", claimedB)
+	}
+	if err := repoA.ReleaseProcessingPaymentIntentClaim(intentID, "worker-a"); err != nil {
+		t.Fatal(err)
+	}
+	claimedB, err = repoB.ClaimProcessingPaymentIntents("worker-b", 10, time.Minute, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(claimedB) != 1 || claimedB[0].ID != intentID {
+		t.Fatalf("repoB did not claim after release: %#v", claimedB)
+	}
+}

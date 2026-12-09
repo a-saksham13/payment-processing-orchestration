@@ -7,3 +7,7 @@
 /webhook-receiver
 /loadtest
 /benchmark-results.json
+
+# Generated artifacts from the local E2E runner
+/.payrail-e2e-bin/
+/test-results/

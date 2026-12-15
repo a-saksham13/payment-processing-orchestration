@@ -204,6 +204,13 @@ func TestPostgresReconciliationClaimsAreExclusive(t *testing.T) {
 		if !stored.ReconcileAfter.Equal(wantDue) {
 			t.Fatalf("attempt %d retry due at %s, want %s", attempt+1, stored.ReconcileAfter, wantDue)
 		}
+		var persistedFailures int
+		if err := repoA.db.QueryRow(`SELECT reconciliation_failures FROM payment_intents WHERE id=$1`, intentID).Scan(&persistedFailures); err != nil {
+			t.Fatalf("read persisted reconciliation failure count: %v", err)
+		}
+		if wantFailures := attempt + 1; persistedFailures != wantFailures {
+			t.Fatalf("attempt %d persisted failure count = %d, want %d", attempt+1, persistedFailures, wantFailures)
+		}
 		tooEarly, err := repoA.ClaimProcessingPaymentIntents("worker-too-early", 10, time.Minute, wantDue.Add(-time.Millisecond))
 		if err != nil {
 			t.Fatal(err)
@@ -218,11 +225,16 @@ func TestPostgresReconciliationClaimsAreExclusive(t *testing.T) {
 		if len(claimed) != 1 || claimed[0].ID != intentID {
 			t.Fatalf("attempt %d did not reclaim intent after backoff: %#v", attempt+1, claimed)
 		}
+		if attempt == len(wantDelays)-1 {
+			break
+		}
 		workerID = "worker-a"
 		deferTime = wantDue
 		if err := repoA.DeferProcessingPaymentIntentReconciliation(intentID, workerID, deferTime); err != nil {
 			t.Fatalf("attempt %d defer processing intent: %v", attempt+2, err)
 		}
 	}
-	_ = repoA.ReleaseProcessingPaymentIntentClaim(intentID, "worker-a")
+	if err := repoA.ReleaseProcessingPaymentIntentClaim(intentID, "worker-a"); err != nil {
+		t.Fatalf("release final reconciliation claim: %v", err)
+	}
 }

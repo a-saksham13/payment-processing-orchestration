@@ -12,7 +12,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # PayRail end-to-end runner for Windows PowerShell 5.1 / PowerShell 7.
-# Version 1.6: PostgreSQL retry backoff validation, scalar query parsing, and race-toolchain diagnostics.
+# Version 1.7: Explicit PostgreSQL timestamp typing and standalone cgo/race toolchain probes.
 # It creates uniquely named disposable databases and never drops the Compose volume.
 
 $script:ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -201,6 +201,88 @@ function Invoke-NativeProcess {
     }
     finally {
         $process.Dispose()
+    }
+}
+
+function Invoke-RaceToolchainProbe {
+    param([string]$CompilerExecutable, [string[]]$CompilerExtraArguments = @())
+
+    $probeDir = Join-Path $script:ResultDir 'race-toolchain-probe'
+    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+
+    # First test the configured C compiler independently of Go/cgo.
+    $cSourcePath = Join-Path $probeDir 'compiler-probe.c'
+    $cExecutablePath = Join-Path $probeDir 'compiler-probe.exe'
+    $cSource = @'
+#include <stdio.h>
+int main(void) {
+    puts("payrail_c_compiler_probe=ok");
+    return 0;
+}
+'@
+    $probeEncoding = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::WriteAllText($cSourcePath, $cSource, $probeEncoding)
+
+    $cCompilerOK = $false
+    $cCompileResult = $null
+    $cRunResult = $null
+    if ($CompilerExecutable) {
+        $cArguments = @()
+        $cArguments += $CompilerExtraArguments
+        $cArguments += @('-Wall', '-Werror', $cSourcePath, '-o', $cExecutablePath)
+        $cCompileResult = Invoke-NativeProcess -Executable $CompilerExecutable -Arguments $cArguments
+        [System.IO.File]::WriteAllText((Join-Path $probeDir 'compiler-probe-build.stdout'), $cCompileResult.StdOut, [System.Text.Encoding]::UTF8)
+        [System.IO.File]::WriteAllText((Join-Path $probeDir 'compiler-probe-build.stderr'), $cCompileResult.StdErr, [System.Text.Encoding]::UTF8)
+        if ($cCompileResult.ExitCode -eq 0 -and (Test-Path -LiteralPath $cExecutablePath)) {
+            $cRunResult = Invoke-NativeProcess -Executable $cExecutablePath -Arguments @()
+            [System.IO.File]::WriteAllText((Join-Path $probeDir 'compiler-probe-run.stdout'), $cRunResult.StdOut, [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText((Join-Path $probeDir 'compiler-probe-run.stderr'), $cRunResult.StdErr, [System.Text.Encoding]::UTF8)
+            $cCompilerOK = ($cRunResult.ExitCode -eq 0 -and $cRunResult.StdOut -match 'payrail_c_compiler_probe=ok')
+        }
+    }
+    else {
+        [System.IO.File]::WriteAllText((Join-Path $probeDir 'compiler-probe-build.stderr'), 'Configured C compiler could not be resolved from go env CC.', [System.Text.Encoding]::UTF8)
+    }
+
+    # Run a tiny Go program that explicitly imports C both normally and with
+    # -race. Comparing the two isolates cgo failures from race-runtime failures.
+    $goProbePath = Join-Path $probeDir 'cgo-race-probe.go'
+    $goProbeSource = @'
+package main
+
+/*
+static int payrail_cgo_race_probe_value(void) { return 42; }
+*/
+import "C"
+import "fmt"
+
+func main() {
+    fmt.Printf("payrail_cgo_race_probe=%d\n", int(C.payrail_cgo_race_probe_value()))
+}
+'@
+    [System.IO.File]::WriteAllText($goProbePath, $goProbeSource, $probeEncoding)
+    $goCgoResult = Invoke-NativeProcess -Executable 'go' -Arguments @('run', $goProbePath)
+    [System.IO.File]::WriteAllText((Join-Path $probeDir 'cgo-probe.stdout'), $goCgoResult.StdOut, [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText((Join-Path $probeDir 'cgo-probe.stderr'), $goCgoResult.StdErr, [System.Text.Encoding]::UTF8)
+    $goCgoOK = ($goCgoResult.ExitCode -eq 0 -and $goCgoResult.StdOut -match 'payrail_cgo_race_probe=42')
+
+    $goRaceResult = Invoke-NativeProcess -Executable 'go' -Arguments @('run', '-race', $goProbePath)
+    [System.IO.File]::WriteAllText((Join-Path $probeDir 'cgo-race-probe.stdout'), $goRaceResult.StdOut, [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText((Join-Path $probeDir 'cgo-race-probe.stderr'), $goRaceResult.StdErr, [System.Text.Encoding]::UTF8)
+    $goRaceOK = ($goRaceResult.ExitCode -eq 0 -and $goRaceResult.StdOut -match 'payrail_cgo_race_probe=42')
+
+    $cStatus = if ($cCompilerOK) { 'PASS' } else { 'FAIL' }
+    $goCgoStatus = if ($goCgoOK) { 'PASS' } else { 'FAIL' }
+    $goRaceStatus = if ($goRaceOK) { 'PASS' } else { 'FAIL' }
+    $details = "C compiler=$cStatus; standalone Go cgo=$goCgoStatus; standalone Go cgo/race=$goRaceStatus. Details: race-toolchain-probe/."
+    Add-Check -Name 'Race toolchain preflight' -Status INFO -Details $details
+    return [pscustomobject]@{
+        CCompilerOK = $cCompilerOK
+        CgoOK = $goCgoOK
+        CgoRaceOK = $goRaceOK
+        CCompilerStatus = $cStatus
+        CgoStatus = $goCgoStatus
+        CgoRaceStatus = $goRaceStatus
     }
 }
 
@@ -631,7 +713,7 @@ function Write-SummaryFiles {
 
     $summary = [ordered]@{
         project = 'PayRail'
-        script_version = '1.6'
+        script_version = '1.7'
         started_at = $script:RunStarted.ToString('o')
         completed_at = (Get-Date).ToUniversalTime().ToString('o')
         result = $summaryResult
@@ -640,6 +722,7 @@ function Write-SummaryFiles {
         integration_test_database = $script:IntegrationDatabaseName
         go_version = $script:GoVersion
         docker_version = $script:DockerVersion
+        race_toolchain = $script:RaceToolchainSummary
         checks = $allChecks
         fatal_error = $script:FatalError
     }
@@ -660,6 +743,7 @@ function Write-SummaryFiles {
     [void]$markdown.AppendLine("- Integration-test database: $($summary.integration_test_database)")
     [void]$markdown.AppendLine("- Go: $($summary.go_version)")
     [void]$markdown.AppendLine("- Docker: $($summary.docker_version)")
+    [void]$markdown.AppendLine("- Race toolchain: $($summary.race_toolchain)")
     [void]$markdown.AppendLine('')
     [void]$markdown.AppendLine('| Status | Test | Details |')
     [void]$markdown.AppendLine('|---|---|---|')
@@ -686,6 +770,7 @@ function Write-SummaryFiles {
     [void]$markdown.AppendLine('- `payrail-*.log`: PayRail process logs.')
     [void]$markdown.AppendLine('- `webhook-receiver-*.log`: sample receiver logs.')
     [void]$markdown.AppendLine('- `go-*.log`: Go test/build command output.')
+    [void]$markdown.AppendLine('- `race-toolchain-probe/`: standalone C compiler and Go cgo/race probe sources and outputs.')
     [void]$markdown.AppendLine('- `db-*.txt`: database integrity checks and row snapshots.')
     [void]$markdown.AppendLine('- `metrics.txt`: Prometheus metrics captured at the end of the run.')
     [void]$markdown.AppendLine('- `benchmarks/*.json`: raw HTTP load-test reports.')
@@ -731,8 +816,20 @@ try {
         $raceEnvironment = Invoke-NativeProcess -Executable 'go' -Arguments @('env', '-json', 'GOOS', 'GOARCH', 'CGO_ENABLED', 'CC', 'GOROOT')
         $raceEnvironmentPath = Join-Path $script:ResultDir 'go-race-toolchain.json'
         [System.IO.File]::WriteAllText($raceEnvironmentPath, $raceEnvironment.StdOut, [System.Text.Encoding]::UTF8)
-        $ccName = (& go env CC 2>&1 | Out-String).Trim()
-        $script:RaceToolchainSummary = "CGO_ENABLED=$cgoEnabled; CC=$ccName"
+        $ccSetting = (& go env CC 2>&1 | Out-String).Trim()
+        $ccName = ''
+        $ccExtraArguments = @()
+        if ($ccSetting -match '^\s*"([^"]+)"\s*(.*)$') {
+            $ccName = $matches[1]
+            $extraText = $matches[2].Trim()
+            if ($extraText) { $ccExtraArguments = @($extraText -split '\s+') }
+        }
+        elseif ($ccSetting) {
+            $ccTokens = @($ccSetting -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $ccName = $ccTokens[0]
+            if ($ccTokens.Count -gt 1) { $ccExtraArguments = @($ccTokens[1..($ccTokens.Count - 1)]) }
+        }
+        $script:RaceToolchainSummary = "CGO_ENABLED=$cgoEnabled; CC=$ccSetting"
         $ccCommand = $null
         $ccExecutable = $null
         if ($ccName) { $ccCommand = Get-Command $ccName -ErrorAction SilentlyContinue }
@@ -742,13 +839,19 @@ try {
         }
         if ($ccExecutable) {
             $ccVersion = Invoke-NativeProcess -Executable $ccExecutable -Arguments @('--version')
+            $ccTarget = Invoke-NativeProcess -Executable $ccExecutable -Arguments @('-dumpmachine')
+            $ccSearch = Invoke-NativeProcess -Executable $ccExecutable -Arguments @('-print-search-dirs')
             [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-race-compiler.txt'), ($ccVersion.StdOut + "`n" + $ccVersion.StdErr), [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-race-compiler-target.txt'), ($ccTarget.StdOut + "`n" + $ccTarget.StdErr), [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-race-compiler-search-paths.txt'), ($ccSearch.StdOut + "`n" + $ccSearch.StdErr), [System.Text.Encoding]::UTF8)
         }
         else {
-            [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-race-compiler.txt'), "Compiler command '$ccName' was not resolved on PATH.", [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-race-compiler.txt'), "Compiler command '$ccSetting' was not resolved on PATH.", [System.Text.Encoding]::UTF8)
         }
 
         if ($cgoEnabled -eq '1') {
+            $raceProbe = Invoke-RaceToolchainProbe -CompilerExecutable $ccExecutable -CompilerExtraArguments $ccExtraArguments
+            $script:RaceToolchainSummary += "; C compiler=$($raceProbe.CCompilerStatus); Go cgo=$($raceProbe.CgoStatus); Go cgo/race=$($raceProbe.CgoRaceStatus)"
             $raceLog = Join-Path $script:ResultDir 'go-test-race.log'
             $raceResult = Invoke-NativeProcess -Executable 'go' -Arguments @('test', '-race', './...')
             [System.IO.File]::WriteAllText($raceLog, $raceResult.StdOut, [System.Text.Encoding]::UTF8)
@@ -1355,13 +1458,14 @@ finally {
             $fallbackChecks = Get-CheckSnapshot
             $fallbackSummary = [ordered]@{
                 project = 'PayRail'
-                script_version = '1.6'
+                script_version = '1.7'
                 started_at = $script:RunStarted.ToString('o')
                 completed_at = (Get-Date).ToUniversalTime().ToString('o')
                 result = 'FAIL_OR_PARTIAL'
                 api_base = $script:ApiBase
                 test_database = $script:DatabaseName
                 integration_test_database = $script:IntegrationDatabaseName
+                race_toolchain = $script:RaceToolchainSummary
                 checks = $fallbackChecks
                 fatal_error = $script:FatalError
             }

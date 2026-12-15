@@ -9,7 +9,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 It performs the full local test workflow against PostgreSQL:
 
-1. Runs `go mod tidy`, unit tests, race tests when cgo is enabled, vet, and the PostgreSQL repository integration test (unless `-SkipUnitTests` is supplied). A known Windows ThreadSanitizer shadow-memory allocation failure (error 87) is reported as an environment skip. Other race-test failures remain failures and trigger a diagnostic rerun with `go test -race -x ./...`; Go toolchain settings and the configured C compiler version are captured in the results bundle. Run race detection under Linux/WSL or CI when the local Windows toolchain cannot execute it. The PostgreSQL integration test also verifies every persisted exponential-backoff interval.
+1. Runs `go mod tidy`, unit tests, race tests when cgo is enabled, vet, and the PostgreSQL repository integration test (unless `-SkipUnitTests` is supplied). A known Windows ThreadSanitizer shadow-memory allocation failure (error 87) is reported as an environment skip. Other race-test failures remain failures and trigger a diagnostic rerun with `go test -race -x ./...`. The runner also compiles/runs a standalone C program, a Go program that imports C without race detection, and the same Go/cgo program with `-race`. These separate C compiler, basic cgo, and race-runtime failures. Run race detection under Linux/WSL or CI when the local Windows toolchain cannot execute it. The PostgreSQL integration test also verifies every persisted exponential-backoff interval.
 2. Starts the Compose PostgreSQL service and creates uniquely named E2E and integration-test databases.
 3. Builds PayRail with the `postgres` tag, the signed webhook receiver, and the HTTP load-test client.
 4. Starts PayRail on a dynamically selected loopback port with local fault injection enabled.
@@ -65,7 +65,7 @@ The local-only fault endpoint is enabled on a loopback-only PayRail bind. The sc
 - `api-transcript.jsonl`: HTTP requests and responses; webhook signing secrets are redacted.
 - `payrail-*.stdout.log`, `payrail-*.stderr.log`: PayRail application logs, including its restart.
 - `webhook-receiver-*.stdout.log`, `webhook-receiver-*.stderr.log`: sample receiver logs.
-- `go-*.log`: Go dependency, test, vet, integration-test, and build output. On a race-build failure, `go-test-race-trace.log` and its stderr counterpart preserve the verbose build trace; `go-race-toolchain.json` and `go-race-compiler.txt` record the toolchain configuration.
+- `go-*.log`: Go dependency, test, vet, integration-test, and build output. On a race-build failure, `go-test-race-trace.log` and its stderr counterpart preserve the verbose build trace; `go-race-toolchain.json`, `go-race-compiler*.txt`, and `race-toolchain-probe/` record compiler, cgo, and race-runtime diagnostics.
 - `db-*.txt`: PostgreSQL query output and row-count snapshots.
 - `metrics.txt`, `metrics-final.txt`: Prometheus metrics snapshots.
 - `benchmarks/*.json`: raw load-test reports for each configured concurrency level, including measurement, drain, and total elapsed duration.

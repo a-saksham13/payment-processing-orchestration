@@ -520,9 +520,12 @@ func (r *PostgresRepository) ReleaseProcessingPaymentIntentClaim(paymentIntentID
 // the PaymentIntent business version because only reconciliation metadata
 // changes in this operation.
 func (r *PostgresRepository) DeferProcessingPaymentIntentReconciliation(paymentIntentID, workerID string, now time.Time) error {
+	// Cast the bound time explicitly: otherwise PostgreSQL can resolve the
+	// untyped parameter in `$3 + interval` as an interval, making the CASE
+	// branches incompatible with the timestamptz ELSE branch.
 	result, err := r.db.Exec(`UPDATE payment_intents
 		SET reconcile_after=CASE
-			WHEN status=$4 THEN $3 + make_interval(secs => LEAST(
+			WHEN status=$4 THEN $3::timestamptz + make_interval(secs => LEAST(
 				300.0::double precision,
 				5.0::double precision * power(2.0::double precision, LEAST(reconciliation_failures, 6)::double precision)
 			))

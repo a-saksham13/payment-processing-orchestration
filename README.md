@@ -498,6 +498,10 @@ This version models a single final capture. After capture, the PaymentIntent bec
 
 All POST endpoints require `Content-Type: application/json`. Empty-action requests should send `{}`. They accept an optional `Idempotency-Key` header.
 
+## Latest reliability changes
+
+See [`docs/implementation-12-changes.md`](docs/implementation-12-changes.md) for the PostgreSQL reconciliation timestamp fix and isolated cgo/race-toolchain diagnostics.
+
 ## Project structure
 
 ```text

@@ -2,10 +2,10 @@ package processor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"sync"
-	"sync/atomic"
 
 	"github.com/example/payrail/internal/domain"
 )
@@ -109,7 +109,6 @@ type refundCacheEntry struct {
 // It retains processor-side operation records so reconciliation can discover
 // successful operations whose HTTP response was deliberately lost.
 type SimulatedProcessor struct {
-	sequence            atomic.Uint64
 	mu                  sync.Mutex
 	authorizations      map[string]authorizationCacheEntry
 	captures            map[string]captureCacheEntry
@@ -126,8 +125,13 @@ func NewSimulatedProcessor() *SimulatedProcessor {
 	}
 }
 
-func (s *SimulatedProcessor) next(prefix string) string {
-	return fmt.Sprintf("%s_%06d", prefix, s.sequence.Add(1))
+// stableProcessorID derives provider-side object IDs from an operation's
+// idempotency key. The simulator's cache is process-local, but IDs remain
+// stable across PayRail restarts. This prevents a restarted simulator from
+// reusing capture IDs that are still protected by PostgreSQL unique indexes.
+func stableProcessorID(prefix, operation, idempotencyKey string) string {
+	digest := sha256.Sum256([]byte(operation + "\x00" + idempotencyKey))
+	return prefix + "_" + hex.EncodeToString(digest[:12])
 }
 
 // InjectPostSuccessFailure makes the next count successful operations of the
@@ -212,19 +216,19 @@ func (s *SimulatedProcessor) Authorize(ctx context.Context, req AuthorizationReq
 	result := AuthorizationResult{}
 	switch req.PaymentMethod.TestScenario {
 	case domain.ScenarioSuccess:
-		result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: s.next("auth"), ProcessorReference: s.next("proc")}
+		result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: stableProcessorID("auth", "authorize", key), ProcessorReference: stableProcessorID("proc", "authorize-reference", key)}
 	case domain.ScenarioDecline:
 		result = AuthorizationResult{Outcome: OutcomeDeclined, FailureCode: "card_declined", FailureMessage: "The simulated issuer declined this payment method."}
 	case domain.ScenarioRequiresAction:
 		if !req.Authenticated {
 			result = AuthorizationResult{Outcome: OutcomeRequiresAction}
 		} else {
-			result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: s.next("auth"), ProcessorReference: s.next("proc")}
+			result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: stableProcessorID("auth", "authorize", key), ProcessorReference: stableProcessorID("proc", "authorize-reference", key)}
 		}
 	case domain.ScenarioAmbiguous:
 		// The processor accepted the authorization. Only the response is
 		// ambiguous, so lookup can later recover this authoritative result.
-		result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: s.next("auth"), ProcessorReference: s.next("proc")}
+		result = AuthorizationResult{Outcome: OutcomeAuthorized, AuthorizationID: stableProcessorID("auth", "authorize", key), ProcessorReference: stableProcessorID("proc", "authorize-reference", key)}
 	default:
 		return AuthorizationResult{}, errors.New("unsupported simulated payment scenario")
 	}
@@ -255,7 +259,7 @@ func (s *SimulatedProcessor) Capture(ctx context.Context, req CaptureRequest) (C
 		}
 		return existing.result, nil
 	}
-	result := CaptureResult{CaptureID: s.next("pcap"), ProcessorReference: s.next("proc")}
+	result := CaptureResult{CaptureID: stableProcessorID("pcap", "capture", key), ProcessorReference: stableProcessorID("proc", "capture-reference", key)}
 	s.captures[key] = captureCacheEntry{request: req, result: result}
 	if s.consumePostSuccessFailureLocked("capture") {
 		return result, errors.New("simulated capture response lost after processor success")
@@ -279,7 +283,7 @@ func (s *SimulatedProcessor) Refund(ctx context.Context, req RefundRequest) (Ref
 		}
 		return existing.result, nil
 	}
-	result := RefundResult{ProcessorReference: s.next("pref")}
+	result := RefundResult{ProcessorReference: stableProcessorID("pref", "refund-reference", key)}
 	s.refunds[key] = refundCacheEntry{request: req, result: result}
 	if s.consumePostSuccessFailureLocked("refund") {
 		return result, errors.New("simulated refund response lost after processor success")

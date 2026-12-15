@@ -327,6 +327,12 @@ func TestReconciliationCanResolveAuthorizationAndCaptureInSeparatePasses(t *test
 	if stillProcessing.Status != domain.StatusProcessing {
 		t.Fatalf("status=%s, want processing", stillProcessing.Status)
 	}
+	// The first unresolved pass schedules a five-second retry. Move the
+	// persisted eligibility time forward in the test rather than sleeping.
+	stillProcessing.ReconcileAfter = time.Now().UTC().Add(-time.Second)
+	if err := repo.SavePaymentIntent(stillProcessing); err != nil {
+		t.Fatal(err)
+	}
 
 	second, err := reconciler.ReconcileOnce(context.Background(), 100)
 	if err != nil {

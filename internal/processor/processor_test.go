@@ -96,3 +96,56 @@ func TestPostSuccessFailureLeavesCaptureAvailableForLookup(t *testing.T) {
 		t.Fatalf("lookup failed to recover capture: %#v", lookup)
 	}
 }
+
+func TestProcessorObjectIDsAreStableAcrossRestartsAndScopedByIdempotencyKey(t *testing.T) {
+	ctx := context.Background()
+	firstProcessor := NewSimulatedProcessor()
+	secondProcessor := NewSimulatedProcessor()
+
+	firstRequest := CaptureRequest{
+		IdempotencyKey: "pi_restart_a/capture/1", PaymentIntentID: "pi_restart_a",
+		AuthorizationID: "auth_restart_a", Amount: 49900, Currency: "INR",
+	}
+	firstResult, err := firstProcessor.Capture(ctx, firstRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A newly constructed processor represents a PayRail process restart. The
+	// same operation key must map to the same provider-side identifiers.
+	replayedAfterRestart, err := secondProcessor.Capture(ctx, firstRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayedAfterRestart != firstResult {
+		t.Fatalf("capture IDs changed across restart: before=%#v after=%#v", firstResult, replayedAfterRestart)
+	}
+
+	secondRequest := firstRequest
+	secondRequest.IdempotencyKey = "pi_restart_b/capture/1"
+	secondRequest.PaymentIntentID = "pi_restart_b"
+	secondRequest.AuthorizationID = "auth_restart_b"
+	secondResult, err := secondProcessor.Capture(ctx, secondRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondResult.CaptureID == firstResult.CaptureID {
+		t.Fatalf("different payment intents received the same processor capture ID %q", firstResult.CaptureID)
+	}
+
+	authorizationRequest := AuthorizationRequest{
+		IdempotencyKey: "pat_restart_a", PaymentIntentID: "pi_restart_a",
+		PaymentMethod: domain.PaymentMethod{ID: "pm_restart_a", TestScenario: domain.ScenarioSuccess},
+		Amount:        49900, Currency: "INR",
+	}
+	firstAuthorization, err := firstProcessor.Authorize(ctx, authorizationRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondAuthorization, err := secondProcessor.Authorize(ctx, authorizationRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstAuthorization != secondAuthorization {
+		t.Fatalf("authorization IDs changed across restart: before=%#v after=%#v", firstAuthorization, secondAuthorization)
+	}
+}

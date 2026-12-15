@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [int]$BenchmarkDurationSeconds = 5,
     [int[]]$BenchmarkConcurrency = @(1, 5, 10),
@@ -12,7 +12,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # PayRail end-to-end runner for Windows PowerShell 5.1 / PowerShell 7.
-# Version 1.4: separate load-report generation from benchmark success and verify outbox drain.
+# Version 1.6: PostgreSQL retry backoff validation, scalar query parsing, and race-toolchain diagnostics.
 # It creates uniquely named disposable databases and never drops the Compose volume.
 
 $script:ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -38,6 +38,7 @@ $script:ApiEnvironment = @{}
 $script:FatalError = $null
 $script:GoVersion = $null
 $script:DockerVersion = $null
+$script:RaceToolchainSummary = 'not collected'
 
 New-Item -ItemType Directory -Force -Path $script:ResultDir, $script:BinDir | Out-Null
 $script:LogPath = Join-Path $script:ResultDir 'runner.log'
@@ -561,12 +562,33 @@ function Wait-DeliveryStatus {
 }
 
 function Invoke-DbQuery {
-    param([string]$Database, [string]$SQL, [string]$Name, [switch]$AllowFailure)
+    param(
+        [string]$Database,
+        [string]$SQL,
+        [string]$Name,
+        [switch]$Scalar,
+        [switch]$AllowFailure
+    )
     $outputFile = Join-Path $script:ResultDir ("db-{0}.txt" -f $Name)
-    $dockerArgs = @('compose', 'exec', '-T', 'postgres', 'psql', '-U', 'payrail', '-d', $Database, '-X', '-A', '-F', '|', '-c', $SQL)
+    $dockerArgs = @('compose', 'exec', '-T', 'postgres', 'psql', '-U', 'payrail', '-d', $Database, '-X', '-A', '-F', '|')
+    if ($Scalar) {
+        # -t suppresses headings and row-count footers. Scalar queries are then
+        # parsed as a number rather than compared against psql's display table.
+        $dockerArgs += '-t'
+    }
+    $dockerArgs += @('-c', $SQL)
     $ok = Invoke-NativeCommand -Name "DB query: $Name" -Executable 'docker' -Arguments $dockerArgs -OutputFile $outputFile -AllowFailure:$AllowFailure
     if (-not $ok) { return $null }
-    return (Get-Content -LiteralPath $outputFile -Raw)
+    $raw = Get-Content -LiteralPath $outputFile -Raw
+    if (-not $Scalar) { return $raw }
+
+    # .NET Framework's UTF8 writer may include a BOM. Remove it before
+    # validating the one-line integer emitted by psql -A -t.
+    $value = ($raw -replace '^\uFEFF', '').Trim()
+    if ($value -notmatch '^-?\d+$') {
+        throw "Scalar database query '$Name' returned a non-integer value: '$value'"
+    }
+    return [long]::Parse($value, [System.Globalization.CultureInfo]::InvariantCulture)
 }
 
 function Get-OutboxBacklogCount {
@@ -609,7 +631,7 @@ function Write-SummaryFiles {
 
     $summary = [ordered]@{
         project = 'PayRail'
-        script_version = '1.4'
+        script_version = '1.6'
         started_at = $script:RunStarted.ToString('o')
         completed_at = (Get-Date).ToUniversalTime().ToString('o')
         result = $summaryResult
@@ -706,11 +728,50 @@ try {
     if (-not $SkipUnitTests) {
         Invoke-NativeCommand -Name 'Go unit tests' -Executable 'go' -Arguments @('test', './...') -OutputFile (Join-Path $script:ResultDir 'go-test.log') | Out-Null
         $cgoEnabled = (& go env CGO_ENABLED 2>&1 | Out-String).Trim()
-        if ($cgoEnabled -eq '1' -and (Get-Command gcc -ErrorAction SilentlyContinue)) {
-            Invoke-NativeCommand -Name 'Go race detector' -Executable 'go' -Arguments @('test', '-race', './...') -OutputFile (Join-Path $script:ResultDir 'go-test-race.log') -AllowFailure | Out-Null
+        $raceEnvironment = Invoke-NativeProcess -Executable 'go' -Arguments @('env', '-json', 'GOOS', 'GOARCH', 'CGO_ENABLED', 'CC', 'GOROOT')
+        $raceEnvironmentPath = Join-Path $script:ResultDir 'go-race-toolchain.json'
+        [System.IO.File]::WriteAllText($raceEnvironmentPath, $raceEnvironment.StdOut, [System.Text.Encoding]::UTF8)
+        $ccName = (& go env CC 2>&1 | Out-String).Trim()
+        $script:RaceToolchainSummary = "CGO_ENABLED=$cgoEnabled; CC=$ccName"
+        $ccCommand = $null
+        $ccExecutable = $null
+        if ($ccName) { $ccCommand = Get-Command $ccName -ErrorAction SilentlyContinue }
+        if ($ccCommand) {
+            $ccExecutable = $ccCommand.Path
+            if (-not $ccExecutable) { $ccExecutable = $ccCommand.Source }
+        }
+        if ($ccExecutable) {
+            $ccVersion = Invoke-NativeProcess -Executable $ccExecutable -Arguments @('--version')
+            [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-race-compiler.txt'), ($ccVersion.StdOut + "`n" + $ccVersion.StdErr), [System.Text.Encoding]::UTF8)
         }
         else {
-            Add-Check -Name 'Go race detector' -Status SKIP -Details "Race detector needs cgo and GCC-compatible compiler; CGO_ENABLED=$cgoEnabled."
+            [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-race-compiler.txt'), "Compiler command '$ccName' was not resolved on PATH.", [System.Text.Encoding]::UTF8)
+        }
+
+        if ($cgoEnabled -eq '1') {
+            $raceLog = Join-Path $script:ResultDir 'go-test-race.log'
+            $raceResult = Invoke-NativeProcess -Executable 'go' -Arguments @('test', '-race', './...')
+            [System.IO.File]::WriteAllText($raceLog, $raceResult.StdOut, [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText("$raceLog.stderr", $raceResult.StdErr, [System.Text.Encoding]::UTF8)
+            $raceOutput = $raceResult.StdOut + "`n" + $raceResult.StdErr
+            if ($raceResult.ExitCode -eq 0) {
+                Add-Check -Name 'Go race detector' -Status PASS
+            }
+            elseif ($raceOutput -match '(?i)ThreadSanitizer failed to allocate.*error code: 87') {
+                Add-Check -Name 'Go race detector' -Status SKIP -Details 'Windows ThreadSanitizer could not reserve its shadow-memory region (error 87); rerun under Linux/WSL or CI. No data race was reported.'
+            }
+            else {
+                # A cgo.exe exit alone is not enough to identify a compiler or
+                # linker problem. Capture Go's exact commands and tool output
+                # without treating an unexplained failure as an environment skip.
+                $raceTrace = Invoke-NativeProcess -Executable 'go' -Arguments @('test', '-race', '-x', './...')
+                [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-test-race-trace.log'), $raceTrace.StdOut, [System.Text.Encoding]::UTF8)
+                [System.IO.File]::WriteAllText((Join-Path $script:ResultDir 'go-test-race-trace.log.stderr'), $raceTrace.StdErr, [System.Text.Encoding]::UTF8)
+                Add-Check -Name 'Go race detector' -Status FAIL -Details ("exit code {0}; see go-test-race.log, go-test-race.log.stderr, go-test-race-trace.log, and go-race-toolchain.json" -f $raceResult.ExitCode)
+            }
+        }
+        else {
+            Add-Check -Name 'Go race detector' -Status SKIP -Details "Race detector requires cgo; CGO_ENABLED=$cgoEnabled. Toolchain diagnostics saved in go-race-toolchain.json."
         }
         Invoke-NativeCommand -Name 'Go vet' -Executable 'go' -Arguments @('vet', './...') -OutputFile (Join-Path $script:ResultDir 'go-vet.log') | Out-Null
     }
@@ -1096,8 +1157,8 @@ FROM (
 ) q;
 '@
         $integritySQL = $integritySQL.Trim()
-        $unbalanced = Invoke-DbQuery -Database $script:DatabaseName -SQL $integritySQL -Name 'unbalanced-journals'
-        Assert-True ($unbalanced -match '(?m)^0\s*$') 'PostgreSQL reports one or more unbalanced journals.'
+        $unbalanced = Invoke-DbQuery -Database $script:DatabaseName -SQL $integritySQL -Name 'unbalanced-journals' -Scalar
+        Assert-Equal $unbalanced 0 'PostgreSQL reports one or more unbalanced journals.'
 
         $snapshotSQL = @'
 SELECT 'payment_intents' AS table_name, COUNT(*) FROM payment_intents
@@ -1193,11 +1254,19 @@ ORDER BY 1;
         Assert-Equal $backlog 0 'Transactional outbox backlog after drain window'
     }
 
+    # Processing operations should have either completed or have been surfaced
+    # by the reconciliation retry policy before the run is considered healthy.
+    $null = Invoke-Stage -Name 'No PaymentIntents remain in processing after load testing' -Action {
+        $processingSQL = "SELECT COUNT(*) FROM payment_intents WHERE status='processing';"
+        $processingCount = Invoke-DbQuery -Database $script:DatabaseName -SQL $processingSQL -Name 'processing-payment-intents-after-load' -Scalar
+        Assert-Equal $processingCount 0 'Processing PaymentIntents remain after benchmark and drain.'
+    }
+
     # Re-check the financial invariant after load-test traffic has added more captures.
     $null = Invoke-Stage -Name 'Ledger remains balanced after load testing' -Action {
         $finalSQL = 'SELECT COUNT(*) FROM (SELECT je.id FROM ledger_journal_entries je JOIN ledger_postings p ON p.journal_entry_id=je.id GROUP BY je.id HAVING SUM(p.debit) <> SUM(p.credit)) q;'
-        $finalUnbalanced = Invoke-DbQuery -Database $script:DatabaseName -SQL $finalSQL -Name 'unbalanced-journals-after-load'
-        Assert-True ($finalUnbalanced -match '(?m)^0\s*$') 'Load-test activity introduced an unbalanced journal.'
+        $finalUnbalanced = Invoke-DbQuery -Database $script:DatabaseName -SQL $finalSQL -Name 'unbalanced-journals-after-load' -Scalar
+        Assert-Equal $finalUnbalanced 0 'Load-test activity introduced an unbalanced journal.'
     }
 
     # Re-capture metrics after the benchmark workload.
@@ -1207,8 +1276,11 @@ ORDER BY 1;
 
     # Database inspection: safe, synthetic data only; never export webhook signing secrets.
     $inspectionSQL = @'
-SELECT id, customer_id, amount, amount_received, amount_refunded, amount_refund_pending, status, version
+SELECT id, customer_id, amount, amount_received, amount_refunded, amount_refund_pending, status, version, reconcile_after, reconciliation_failures, reconciliation_locked_by, reconciliation_locked_until
 FROM payment_intents ORDER BY created_at DESC LIMIT 50;
+SELECT id, payment_intent_id, processor_capture_id, amount, captured_at FROM captures ORDER BY captured_at DESC LIMIT 50;
+SELECT id, status, pending_capture_amount, reconcile_after, reconciliation_failures, reconciliation_locked_by, reconciliation_locked_until
+FROM payment_intents WHERE status='processing' ORDER BY reconcile_after, id;
 SELECT event_type, status, COUNT(*) FROM outbox_events GROUP BY event_type, status ORDER BY event_type, status;
 SELECT event_type, status, COUNT(*) FROM webhook_deliveries GROUP BY event_type, status ORDER BY event_type, status;
 SELECT reference_type, COUNT(*) FROM ledger_journal_entries GROUP BY reference_type ORDER BY reference_type;
@@ -1228,6 +1300,7 @@ SELECT COUNT(*) AS unbalanced_journals FROM (
         "OS: $([Environment]::OSVersion.VersionString)",
         "PowerShell: $($PSVersionTable.PSVersion)",
         "Go: $script:GoVersion",
+        "Go race toolchain: $script:RaceToolchainSummary",
         "Docker: $script:DockerVersion",
         "API base: $script:ApiBase",
         "E2E database: $script:DatabaseName",
@@ -1282,7 +1355,7 @@ finally {
             $fallbackChecks = Get-CheckSnapshot
             $fallbackSummary = [ordered]@{
                 project = 'PayRail'
-                script_version = '1.4'
+                script_version = '1.6'
                 started_at = $script:RunStarted.ToString('o')
                 completed_at = (Get-Date).ToUniversalTime().ToString('o')
                 result = 'FAIL_OR_PARTIAL'

@@ -257,7 +257,9 @@ func updatePaymentIntent(executor sqlExecutor, p domain.PaymentIntent) error {
 		amount_received=$13, amount_refunded=$14, amount_refund_pending=$15,
 		last_payment_error=$16::jsonb, next_action=$17::jsonb,
 		authorization_id=$18, updated_at=$19, canceled_at=$20,
-		authentication_done=$21, active_attempt_id=$22, reconcile_after=$23, version=version+1
+		authentication_done=$21, active_attempt_id=$22, reconcile_after=$23,
+		reconciliation_failures=CASE WHEN status <> $8 OR $8 <> 'processing' THEN 0 ELSE reconciliation_failures END,
+		version=version+1
 		WHERE id=$1 AND version=$24`,
 		p.ID, p.Object, p.CustomerID, p.MerchantID, nullableString(p.PaymentMethodID), p.Amount,
 		p.Currency, string(p.Status), string(p.CaptureMethod), string(p.ConfirmationMethod),
@@ -513,6 +515,36 @@ func (r *PostgresRepository) ReleaseProcessingPaymentIntentClaim(paymentIntentID
 	return err
 }
 
+// DeferProcessingPaymentIntentReconciliation releases a worker's claim and
+// schedules a bounded exponential retry. It deliberately does not increment
+// the PaymentIntent business version because only reconciliation metadata
+// changes in this operation.
+func (r *PostgresRepository) DeferProcessingPaymentIntentReconciliation(paymentIntentID, workerID string, now time.Time) error {
+	result, err := r.db.Exec(`UPDATE payment_intents
+		SET reconcile_after=CASE
+			WHEN status=$4 THEN $3 + make_interval(secs => LEAST(
+				300.0::double precision,
+				5.0::double precision * power(2.0::double precision, LEAST(reconciliation_failures, 6)::double precision)
+			))
+			ELSE reconcile_after
+		END,
+		reconciliation_failures=CASE WHEN status=$4 THEN reconciliation_failures+1 ELSE 0 END,
+		reconciliation_locked_by=NULL, reconciliation_locked_until=NULL
+		WHERE id=$1 AND reconciliation_locked_by=$2`,
+		paymentIntentID, workerID, now.UTC(), string(domain.StatusProcessing))
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
 func (r *PostgresRepository) ListOutboxEvents(limit int) ([]domain.OutboxEvent, error) {
 	if limit <= 0 {
 		limit = 100
@@ -696,7 +728,7 @@ func mapSQLError(err error) error {
 	type sqlStater interface{ SQLState() string }
 	var state sqlStater
 	if errors.As(err, &state) && state.SQLState() == "23505" {
-		return ErrConflict
+		return &SQLConflictError{SQLState: state.SQLState(), Cause: err}
 	}
 	return err
 }

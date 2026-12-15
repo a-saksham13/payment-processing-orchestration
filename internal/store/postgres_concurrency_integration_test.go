@@ -183,4 +183,46 @@ func TestPostgresReconciliationClaimsAreExclusive(t *testing.T) {
 	if len(claimedB) != 1 || claimedB[0].ID != intentID {
 		t.Fatalf("repoB did not claim after release: %#v", claimedB)
 	}
+	// Exercise every step of the persisted PostgreSQL backoff schedule. Use
+	// microsecond precision because PostgreSQL TIMESTAMPTZ stores microseconds.
+	deferredAt := time.Now().UTC().Truncate(time.Microsecond)
+	workerID := "worker-b"
+	if err := repoB.DeferProcessingPaymentIntentReconciliation(intentID, workerID, deferredAt); err != nil {
+		t.Fatalf("defer processing intent: %v", err)
+	}
+	wantDelays := []time.Duration{
+		5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second,
+		80 * time.Second, 160 * time.Second, 5 * time.Minute, 5 * time.Minute,
+	}
+	deferTime := deferredAt
+	for attempt, delay := range wantDelays {
+		stored, err := repoA.GetPaymentIntent(intentID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDue := deferTime.Add(delay)
+		if !stored.ReconcileAfter.Equal(wantDue) {
+			t.Fatalf("attempt %d retry due at %s, want %s", attempt+1, stored.ReconcileAfter, wantDue)
+		}
+		tooEarly, err := repoA.ClaimProcessingPaymentIntents("worker-too-early", 10, time.Minute, wantDue.Add(-time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tooEarly) != 0 {
+			t.Fatalf("attempt %d claimed processing intent before backoff elapsed: %#v", attempt+1, tooEarly)
+		}
+		claimed, err := repoA.ClaimProcessingPaymentIntents("worker-a", 10, time.Minute, wantDue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(claimed) != 1 || claimed[0].ID != intentID {
+			t.Fatalf("attempt %d did not reclaim intent after backoff: %#v", attempt+1, claimed)
+		}
+		workerID = "worker-a"
+		deferTime = wantDue
+		if err := repoA.DeferProcessingPaymentIntentReconciliation(intentID, workerID, deferTime); err != nil {
+			t.Fatalf("attempt %d defer processing intent: %v", attempt+2, err)
+		}
+	}
+	_ = repoA.ReleaseProcessingPaymentIntentClaim(intentID, "worker-a")
 }

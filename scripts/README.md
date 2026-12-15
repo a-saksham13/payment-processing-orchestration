@@ -9,7 +9,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 
 It performs the full local test workflow against PostgreSQL:
 
-1. Runs `go mod tidy`, unit tests, race tests when cgo/GCC are available, vet, and the PostgreSQL repository integration test (unless `-SkipUnitTests` is supplied).
+1. Runs `go mod tidy`, unit tests, race tests when cgo is enabled, vet, and the PostgreSQL repository integration test (unless `-SkipUnitTests` is supplied). A known Windows ThreadSanitizer shadow-memory allocation failure (error 87) is reported as an environment skip. Other race-test failures remain failures and trigger a diagnostic rerun with `go test -race -x ./...`; Go toolchain settings and the configured C compiler version are captured in the results bundle. Run race detection under Linux/WSL or CI when the local Windows toolchain cannot execute it. The PostgreSQL integration test also verifies every persisted exponential-backoff interval.
 2. Starts the Compose PostgreSQL service and creates uniquely named E2E and integration-test databases.
 3. Builds PayRail with the `postgres` tag, the signed webhook receiver, and the HTTP load-test client.
 4. Starts PayRail on a dynamically selected loopback port with local fault injection enabled.
@@ -18,8 +18,8 @@ It performs the full local test workflow against PostgreSQL:
 7. Exercises refunds, balance derivation, settlement, payout, and ledger journal balancing.
 8. Exercises valid/invalid webhook signatures, fan-out, retry, dead-letter, replay, and endpoint enable/disable.
 9. Injects authorization, capture, and refund response-loss faults and waits for reconciliation.
-10. Restarts PayRail against the same database and verifies persisted resources and cached idempotency responses.
-11. Disables webhook destinations during the API load-test sweep. It independently validates the JSON report and zero-failure benchmark result, then waits up to 90 seconds for the transactional outbox to drain before capturing final database integrity queries, metrics, process logs, and snapshots.
+10. Restarts PayRail against the same database and verifies persisted resources and cached idempotency responses. The simulated processor derives provider-side IDs from operation idempotency keys so restarted processes do not reuse existing capture IDs.
+11. Disables webhook destinations during the API load-test sweep. It independently validates the JSON report and zero-failure benchmark result, then waits up to 90 seconds for the transactional outbox to drain. Scalar count assertions use `psql -t` and are parsed as integers, avoiding header/footer text being mistaken for a count. It also asserts that no PaymentIntents remain in `processing` and captures reconciliation backoff/lease metadata and recent processor capture IDs in the final database snapshot.
 
 ## Results
 
@@ -65,7 +65,7 @@ The local-only fault endpoint is enabled on a loopback-only PayRail bind. The sc
 - `api-transcript.jsonl`: HTTP requests and responses; webhook signing secrets are redacted.
 - `payrail-*.stdout.log`, `payrail-*.stderr.log`: PayRail application logs, including its restart.
 - `webhook-receiver-*.stdout.log`, `webhook-receiver-*.stderr.log`: sample receiver logs.
-- `go-*.log`: Go dependency, test, vet, integration-test, and build output.
+- `go-*.log`: Go dependency, test, vet, integration-test, and build output. On a race-build failure, `go-test-race-trace.log` and its stderr counterpart preserve the verbose build trace; `go-race-toolchain.json` and `go-race-compiler.txt` record the toolchain configuration.
 - `db-*.txt`: PostgreSQL query output and row-count snapshots.
 - `metrics.txt`, `metrics-final.txt`: Prometheus metrics snapshots.
 - `benchmarks/*.json`: raw load-test reports for each configured concurrency level, including measurement, drain, and total elapsed duration.

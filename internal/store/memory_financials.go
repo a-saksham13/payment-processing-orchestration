@@ -59,6 +59,7 @@ func (r *MemoryRepository) SaveCapturedPaymentState(intent domain.PaymentIntent,
 	r.captures[capture.ID] = capture
 	r.capturesByIntent[intent.ID] = capture.ID
 	r.addOutboxEventLocked(event)
+	delete(r.reconciliationFailures, intent.ID)
 	return nil
 }
 

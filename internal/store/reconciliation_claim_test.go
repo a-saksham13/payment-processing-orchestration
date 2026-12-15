@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -93,5 +94,58 @@ func TestProcessingPaymentClaimCanBeRecoveredAfterLeaseExpiry(t *testing.T) {
 	}
 	if len(stillLeased) != 0 {
 		t.Fatalf("stale owner released a replacement lease: %#v", stillLeased)
+	}
+}
+
+func TestDeferProcessingPaymentIntentReconciliationUsesExponentialBackoff(t *testing.T) {
+	repo := NewMemoryRepository()
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	intent := domain.PaymentIntent{
+		Version: 1, ID: "pi_reconcile_backoff", Object: "payment_intent",
+		CustomerID: "cus_reconcile_backoff", MerchantID: domain.DemoMerchantID,
+		Amount: 1000, Currency: "INR", Status: domain.StatusProcessing,
+		CaptureMethod: domain.CaptureAutomatic, ConfirmationMethod: domain.ConfirmationAutomatic,
+		CreatedAt: now, UpdatedAt: now, ReconcileAfter: now,
+	}
+	if err := repo.CreatePaymentIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+
+	wantDelays := []time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+		80 * time.Second,
+		160 * time.Second,
+		5 * time.Minute,
+		5 * time.Minute, // The cap remains in effect for subsequent failures.
+	}
+	for attempt, delay := range wantDelays {
+		workerID := fmt.Sprintf("worker-%d", attempt)
+		claimed, err := repo.ClaimProcessingPaymentIntents(workerID, 10, time.Minute, now)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("attempt %d claim = %d items, error %v", attempt+1, len(claimed), err)
+		}
+		if err := repo.DeferProcessingPaymentIntentReconciliation(intent.ID, workerID, now); err != nil {
+			t.Fatalf("attempt %d defer: %v", attempt+1, err)
+		}
+		stored, err := repo.GetPaymentIntent(intent.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantDue := now.Add(delay)
+		if !stored.ReconcileAfter.Equal(wantDue) {
+			t.Fatalf("attempt %d retry scheduled at %s, want %s", attempt+1, stored.ReconcileAfter, wantDue)
+		}
+
+		beforeDue, err := repo.ClaimProcessingPaymentIntents("too-early", 10, time.Minute, wantDue.Add(-time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(beforeDue) != 0 {
+			t.Fatalf("attempt %d was claimable before its backoff elapsed", attempt+1)
+		}
+		now = wantDue
 	}
 }

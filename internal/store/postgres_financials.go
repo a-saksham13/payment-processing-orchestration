@@ -13,51 +13,55 @@ import (
 
 func (r *PostgresRepository) SaveCapturedPaymentState(intent domain.PaymentIntent, attempt *domain.PaymentAttempt, event domain.OutboxEvent, capture domain.Capture, journal domain.LedgerJournalEntry) error {
 	if err := validateCaptureRecord(intent, capture); err != nil {
-		return ErrConflict
+		return &CapturePersistenceError{Stage: "validate_capture_record", Detail: err.Error(), Cause: ErrConflict}
 	}
 	if err := validateFinancialEvent(event, "payment_intent.succeeded", intent.ID); err != nil {
-		return err
+		return &CapturePersistenceError{Stage: "validate_success_event", Detail: err.Error(), Cause: err}
 	}
 	if err := validateCaptureJournal(capture, journal); err != nil {
-		return err
+		return &CapturePersistenceError{Stage: "validate_capture_journal", Detail: err.Error(), Cause: err}
 	}
 	tx, err := r.db.Begin()
 	if err != nil {
-		return err
+		return &CapturePersistenceError{Stage: "begin_transaction", Cause: err}
 	}
 	if err := updatePaymentIntent(tx, intent); err != nil {
 		_ = tx.Rollback()
-		return err
+		detail := fmt.Sprintf("expected PaymentIntent version %d", paymentVersionOrInitial(intent.Version))
+		return &CapturePersistenceError{Stage: "update_payment_intent", Detail: detail, Cause: err}
 	}
 	if attempt != nil {
 		if attempt.PaymentIntentID != intent.ID {
 			_ = tx.Rollback()
-			return ErrConflict
+			return &CapturePersistenceError{Stage: "validate_attempt", Detail: "attempt belongs to a different PaymentIntent", Cause: ErrConflict}
 		}
 		if err := saveAttempt(tx, *attempt); err != nil {
 			_ = tx.Rollback()
-			return err
+			return &CapturePersistenceError{Stage: "save_attempt", Detail: fmt.Sprintf("attempt_id=%s", attempt.ID), Cause: err}
 		}
 	}
 	// Serialize every operation that can change the merchant's pending ledger
 	// balance, including zero-net captures, with settlement batch creation.
 	if err := lockFinancialAccounts(tx, journal, []ledgerAccountKey{{code: domain.AccountMerchantPending, ownerID: capture.MerchantID, currency: capture.Currency}}); err != nil {
 		_ = tx.Rollback()
-		return err
+		return &CapturePersistenceError{Stage: "lock_financial_accounts", Cause: err}
 	}
 	if err := insertCapture(tx, capture); err != nil {
 		_ = tx.Rollback()
-		return err
+		return &CapturePersistenceError{Stage: "insert_capture", Detail: fmt.Sprintf("payment_intent_id=%s processor_capture_id=%s", capture.PaymentIntentID, capture.ProcessorCaptureID), Cause: err}
 	}
 	if err := insertLedgerJournal(tx, journal); err != nil {
 		_ = tx.Rollback()
-		return err
+		return &CapturePersistenceError{Stage: "insert_ledger_journal", Detail: fmt.Sprintf("journal_id=%s reference_id=%s", journal.ID, journal.ReferenceID), Cause: err}
 	}
 	if err := insertOutboxEvent(tx, event); err != nil {
 		_ = tx.Rollback()
-		return err
+		return &CapturePersistenceError{Stage: "insert_outbox_event", Detail: fmt.Sprintf("event_id=%s", event.ID), Cause: err}
 	}
-	return mapSQLError(tx.Commit())
+	if err := mapSQLError(tx.Commit()); err != nil {
+		return &CapturePersistenceError{Stage: "commit_transaction", Cause: err}
+	}
+	return nil
 }
 
 func insertCapture(tx *sql.Tx, capture domain.Capture) error {

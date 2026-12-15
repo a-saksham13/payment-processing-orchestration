@@ -31,6 +31,7 @@ type Repository interface {
 	ListProcessingPaymentIntents(limit int) ([]domain.PaymentIntent, error)
 	ClaimProcessingPaymentIntents(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.PaymentIntent, error)
 	ReleaseProcessingPaymentIntentClaim(paymentIntentID, workerID string) error
+	DeferProcessingPaymentIntentReconciliation(paymentIntentID, workerID string, now time.Time) error
 }
 
 // MemoryRepository is intentionally process-local. It is useful for learning
@@ -41,27 +42,28 @@ type reconciliationClaim struct {
 }
 
 type MemoryRepository struct {
-	mu                   sync.RWMutex
-	intents              map[string]domain.PaymentIntent
-	methods              map[string]domain.PaymentMethod
-	attempts             map[string]domain.PaymentAttempt
-	attemptsByIntent     map[string][]string
-	idempotency          map[string]idempotencyRecord
-	outboxEvents         map[string]domain.OutboxEvent
-	outboxOrder          []string
-	webhookEndpoints     map[string]domain.WebhookEndpoint
-	webhookDeliveries    map[string]domain.WebhookDelivery
-	webhookDeliveryOrder []string
-	webhookAttempts      map[string][]domain.WebhookDeliveryAttempt
-	captures             map[string]domain.Capture
-	capturesByIntent     map[string]string
-	refunds              map[string]domain.Refund
-	refundsByIntent      map[string][]string
-	ledgerJournals       map[string]domain.LedgerJournalEntry
-	ledgerJournalOrder   []string
-	settlementBatches    map[string]domain.SettlementBatch
-	reconciliationClaims map[string]reconciliationClaim
-	payouts              map[string]domain.Payout
+	mu                     sync.RWMutex
+	intents                map[string]domain.PaymentIntent
+	methods                map[string]domain.PaymentMethod
+	attempts               map[string]domain.PaymentAttempt
+	attemptsByIntent       map[string][]string
+	idempotency            map[string]idempotencyRecord
+	outboxEvents           map[string]domain.OutboxEvent
+	outboxOrder            []string
+	webhookEndpoints       map[string]domain.WebhookEndpoint
+	webhookDeliveries      map[string]domain.WebhookDelivery
+	webhookDeliveryOrder   []string
+	webhookAttempts        map[string][]domain.WebhookDeliveryAttempt
+	captures               map[string]domain.Capture
+	capturesByIntent       map[string]string
+	refunds                map[string]domain.Refund
+	refundsByIntent        map[string][]string
+	ledgerJournals         map[string]domain.LedgerJournalEntry
+	ledgerJournalOrder     []string
+	settlementBatches      map[string]domain.SettlementBatch
+	reconciliationClaims   map[string]reconciliationClaim
+	reconciliationFailures map[string]int
+	payouts                map[string]domain.Payout
 }
 
 type idempotencyRecord struct {
@@ -74,23 +76,24 @@ type idempotencyRecord struct {
 
 func NewMemoryRepository() *MemoryRepository {
 	return &MemoryRepository{
-		intents:              make(map[string]domain.PaymentIntent),
-		methods:              make(map[string]domain.PaymentMethod),
-		attempts:             make(map[string]domain.PaymentAttempt),
-		attemptsByIntent:     make(map[string][]string),
-		idempotency:          make(map[string]idempotencyRecord),
-		outboxEvents:         make(map[string]domain.OutboxEvent),
-		webhookEndpoints:     make(map[string]domain.WebhookEndpoint),
-		webhookDeliveries:    make(map[string]domain.WebhookDelivery),
-		webhookAttempts:      make(map[string][]domain.WebhookDeliveryAttempt),
-		captures:             make(map[string]domain.Capture),
-		capturesByIntent:     make(map[string]string),
-		refunds:              make(map[string]domain.Refund),
-		refundsByIntent:      make(map[string][]string),
-		ledgerJournals:       make(map[string]domain.LedgerJournalEntry),
-		settlementBatches:    make(map[string]domain.SettlementBatch),
-		reconciliationClaims: make(map[string]reconciliationClaim),
-		payouts:              make(map[string]domain.Payout),
+		intents:                make(map[string]domain.PaymentIntent),
+		methods:                make(map[string]domain.PaymentMethod),
+		attempts:               make(map[string]domain.PaymentAttempt),
+		attemptsByIntent:       make(map[string][]string),
+		idempotency:            make(map[string]idempotencyRecord),
+		outboxEvents:           make(map[string]domain.OutboxEvent),
+		webhookEndpoints:       make(map[string]domain.WebhookEndpoint),
+		webhookDeliveries:      make(map[string]domain.WebhookDelivery),
+		webhookAttempts:        make(map[string][]domain.WebhookDeliveryAttempt),
+		captures:               make(map[string]domain.Capture),
+		capturesByIntent:       make(map[string]string),
+		refunds:                make(map[string]domain.Refund),
+		refundsByIntent:        make(map[string][]string),
+		ledgerJournals:         make(map[string]domain.LedgerJournalEntry),
+		settlementBatches:      make(map[string]domain.SettlementBatch),
+		reconciliationClaims:   make(map[string]reconciliationClaim),
+		reconciliationFailures: make(map[string]int),
+		payouts:                make(map[string]domain.Payout),
 	}
 }
 
@@ -176,6 +179,9 @@ func (r *MemoryRepository) SavePaymentState(p domain.PaymentIntent, attempt *dom
 			r.attemptsByIntent[p.ID] = append(r.attemptsByIntent[p.ID], attempt.ID)
 		}
 		r.attempts[attempt.ID] = *attempt
+	}
+	if current.Status != domain.StatusProcessing || p.Status != domain.StatusProcessing {
+		delete(r.reconciliationFailures, p.ID)
 	}
 	p.Version = expectedVersion + 1
 	r.intents[p.ID] = p.Clone()
@@ -382,6 +388,52 @@ func (r *MemoryRepository) ReleaseProcessingPaymentIntentClaim(paymentIntentID, 
 		delete(r.reconciliationClaims, paymentIntentID)
 	}
 	return nil
+}
+
+// DeferProcessingPaymentIntentReconciliation applies bounded exponential
+// backoff after an unresolved or failed reconciliation attempt. It also
+// releases the current claim so another worker cannot immediately repeat it.
+func (r *MemoryRepository) DeferProcessingPaymentIntentReconciliation(paymentIntentID, workerID string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	intent, exists := r.intents[paymentIntentID]
+	if !exists {
+		return ErrNotFound
+	}
+	claim, claimed := r.reconciliationClaims[paymentIntentID]
+	if !claimed || claim.workerID != workerID {
+		return ErrConflict
+	}
+	if intent.Status != domain.StatusProcessing {
+		delete(r.reconciliationClaims, paymentIntentID)
+		delete(r.reconciliationFailures, paymentIntentID)
+		return nil
+	}
+	failures := r.reconciliationFailures[paymentIntentID]
+	intent.ReconcileAfter = now.UTC().Add(reconciliationFailureBackoff(failures))
+	r.reconciliationFailures[paymentIntentID] = failures + 1
+	r.intents[paymentIntentID] = intent.Clone()
+	delete(r.reconciliationClaims, paymentIntentID)
+	return nil
+}
+
+func reconciliationFailureBackoff(failures int) time.Duration {
+	delays := [...]time.Duration{
+		5 * time.Second,
+		10 * time.Second,
+		20 * time.Second,
+		40 * time.Second,
+		80 * time.Second,
+		160 * time.Second,
+		5 * time.Minute,
+	}
+	if failures < 0 {
+		failures = 0
+	}
+	if failures >= len(delays) {
+		return delays[len(delays)-1]
+	}
+	return delays[failures]
 }
 
 func (r *MemoryRepository) ListOutboxEvents(limit int) ([]domain.OutboxEvent, error) {

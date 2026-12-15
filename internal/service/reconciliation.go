@@ -59,17 +59,31 @@ func (s *ReconciliationService) ReconcileOnce(ctx context.Context, limit int) (R
 		}
 		stats.PaymentsChecked++
 		resolved, reconcileErr := s.payments.ReconcileProcessingIntent(ctx, intent.ID)
-		releaseErr := s.repo.ReleaseProcessingPaymentIntentClaim(intent.ID, workerID)
 		if reconcileErr != nil {
 			stats.PaymentsFailed++
 			if firstErr == nil {
 				firstErr = fmt.Errorf("reconcile payment intent %s: %w", intent.ID, reconcileErr)
 			}
-		} else if resolved {
-			stats.PaymentsResolved++
 		}
-		if releaseErr != nil && firstErr == nil {
-			firstErr = fmt.Errorf("release reconciliation claim for payment intent %s: %w", intent.ID, releaseErr)
+
+		// Both failures and non-authoritative results are deferred. Keeping the
+		// claim until this atomic update prevents the same worker or another
+		// instance from immediately retrying a hot record.
+		if reconcileErr != nil || !resolved {
+			deferErr := s.repo.DeferProcessingPaymentIntentReconciliation(intent.ID, workerID, time.Now().UTC())
+			if deferErr != nil {
+				_ = s.repo.ReleaseProcessingPaymentIntentClaim(intent.ID, workerID)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("defer reconciliation for payment intent %s: %w", intent.ID, deferErr)
+				} else {
+					firstErr = fmt.Errorf("%w; defer reconciliation for payment intent %s: %v", firstErr, intent.ID, deferErr)
+				}
+			}
+		} else {
+			if err := s.repo.ReleaseProcessingPaymentIntentClaim(intent.ID, workerID); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("release reconciliation claim for payment intent %s: %w", intent.ID, err)
+			}
+			stats.PaymentsResolved++
 		}
 	}
 

@@ -510,6 +510,9 @@ func (h *Handler) markPayoutPaid(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) writeServiceError(w http.ResponseWriter, err error) {
 	var serviceErr *service.Error
 	if errors.As(err, &serviceErr) {
+		if serviceErr.InternalCause != nil {
+			h.logger.Error("payment operation persistence failed", "error", serviceErr.InternalCause)
+		}
 		writeError(w, serviceErr.HTTPStatus, serviceErr.Code, serviceErr.Message)
 		return
 	}

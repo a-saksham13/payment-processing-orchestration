@@ -7,9 +7,10 @@ import (
 )
 
 type Error struct {
-	Code       string
-	Message    string
-	HTTPStatus int
+	Code          string
+	Message       string
+	HTTPStatus    int
+	InternalCause error // logged by the HTTP handler; never returned to clients
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -35,7 +36,12 @@ func MapStoreError(err error, resource string) error {
 		return NotFound(resource + " not found")
 	}
 	if errors.Is(err, store.ErrConflict) {
-		return Conflict(resource + " is in a state that does not allow this operation")
+		conflict := Conflict(resource + " is in a state that does not allow this operation").(*Error)
+		var captureErr *store.CapturePersistenceError
+		if errors.As(err, &captureErr) {
+			conflict.InternalCause = captureErr
+		}
+		return conflict
 	}
 	return err
 }

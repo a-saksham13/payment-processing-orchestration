@@ -63,7 +63,7 @@ Labels intentionally exclude resource IDs, raw paths, customer data, and payment
 - The simulated processor's operation cache is process-local. This increment models a lost response while the PayRail process and simulator remain alive. It does not recover an operation after the simulator itself restarts. A real processor's durable idempotency/lookup API is the external source of truth.
 - Reconciliation candidates are not yet claimed with a distributed database lease. Multiple PayRail instances can inspect the same candidate. Processor idempotency and repository uniqueness protect important side effects, but multi-instance coordination and state-transition locking need further work.
 - The service-wide payment mutation mutex remains process-local. Database-level optimistic concurrency or row-locking for all payment mutations is future work.
-- Metrics are in-process counters and reset when PayRail restarts. They are intentionally lightweight and dependency-free for this learning project. Reconciliation outcomes distinguish `resolved`, `unresolved` (no result yet), and `error` (lookup or retry failed).
+- Metrics are in-process counters and reset when PayRail restarts. They are intentionally lightweight and dependency-free for this project. Reconciliation outcomes distinguish `resolved`, `unresolved` (no result yet), and `error` (lookup or retry failed).
 - PostgreSQL integration execution remains unverified in this environment. The migration and PostgreSQL repository code are included, but a live PostgreSQL/Docker run is still required locally.
 
 

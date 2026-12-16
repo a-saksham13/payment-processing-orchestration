@@ -1,197 +1,282 @@
 # PayRail architecture
 
-## Scope
+This document describes the frozen Implementation 14.1 system. It is an implementation map, not a production reference architecture.
 
-This document describes the combined architecture built across implementations 01-13: the PaymentIntent API and lifecycle, simulated processor, PostgreSQL persistence, transactional outbox, signed webhook delivery, double-entry financial ledger, refunds, settlement, payouts, financial workflows, processor reconciliation, optimistic PaymentIntent concurrency, failure injection, metrics, and local load testing.
+## 1. System at a glance
 
+PayRail separates HTTP transport, application workflows, processor interaction, persistence and asynchronous work. The API process also runs webhook and reconciliation workers. PostgreSQL is the shared durable repository when the `postgres` build tag and `DATABASE_URL` are configured; otherwise, an in-memory repository is used.
 
-## Reliability and reconciliation
-
-A background `ReconciliationRunner` invokes `ReconciliationService.ReconcileOnce` on a configurable interval. It claims eligible `processing` PaymentIntents and due `pending` refunds. Before an authorization or capture call, PaymentService commits the PaymentIntent as `processing`, stores the exact `PendingCaptureAmount` for captures, and sets `ReconcileAfter` to 30 seconds in the future. Before a refund processor call, FinancialService commits the refund reservation with the same 30-second grace period. These grace periods prevent ordinary in-flight API requests from being immediately raced by reconciliation. When either API processor call returns an ambiguous result, the API call has finished and the operation becomes immediately eligible for lookup. Subsequent failed recovery attempts use persisted exponential backoff starting at five seconds and capped at five minutes. Reconciliation first looks up the operation using its stable key. If no record exists, it re-submits the exact operation with the same idempotency key, covering a crash after the local pre-operation commit but before the request reached the processor. A missing lookup result is not treated as a definitive decline.
-
-`SimulatedProcessor` now caches authorization, capture, and refund requests/results by stable operation key and exposes lookup methods. It supports controlled post-success response-loss injection for `authorize`, `capture`, and `refund`. The debug HTTP endpoint is registered only when `PAYRAIL_ENABLE_FAULT_INJECTION=true` and the server binds to a loopback host. The simulator cache is process-local, so the exercise covers a lost response while PayRail remains running, not recovery across process restart.
-
-The `/metrics` endpoint exports Prometheus text metrics. `observability.Metrics` uses bounded labels (route pattern, method, status, and finite outcome names) and excludes resource IDs, raw URL paths, customer data, and payment amounts. API instrumentation wraps the HTTP handler; webhook workers record attempts, retries, dead letters, and errors; the reconciliation runner records runs and resolved/unresolved candidates.
-
-Migration `004_reliability_indexes.sql` adds partial indexes for reconciliation candidate scans. Migration `005_pending_capture_recovery.sql` stores the exact pending capture amount so a partially captured payment can be safely retried after an interrupted operation. Migration `006_payment_intent_versions.sql` adds the optimistic-concurrency revision used by repository compare-and-swap updates. Migration `007_reconciliation_claims.sql` adds `reconcile_after`, claim owner/expiry fields and partial indexes for eligible payment work. Migration `008_reconciliation_failure_backoff.sql` persists payment retry counts. Migration `009_refund_reconciliation_claims.sql` adds refund eligibility timestamps, claim owner/expiry fields, failure counters and partial indexes.
-
-PaymentIntent mutations now use optimistic concurrency control. Each object carries an internal `version`; PostgreSQL updates use `WHERE id = $id AND version = $expected`, increment the version on success, and return a conflict when the row has changed. The in-memory repository performs the equivalent comparison under its mutex. The former service-wide `PaymentService` mutex was removed because it only serialized goroutines inside one process and did not coordinate separate instances. Deterministic tests create two independent services that read the same revision and race to confirm or reconcile; one writer commits and the stale writer receives a conflict. Concurrent refund tests also verify that refund totals cannot exceed the captured amount.
-
-The PostgreSQL reconciliation claim uses a CTE with `FOR UPDATE SKIP LOCKED` to claim due PaymentIntents and refunds and persist a worker ID plus expiry. A worker releases its claim after each pass; if it crashes, another instance can reclaim the row after expiry. The in-memory repository mirrors the claim contract under its mutex. Eligibility and ownership deliberately solve separate problems: `reconcile_after` prevents the worker from competing with a fresh API operation, while the lease prevents two reconciliation workers from owning the same operation. PaymentIntent version checks and idempotent refund finalization remain the final guards against stale/concurrent completion. Claims are not renewed, so unusually long-running reconciliation handlers should be bounded below the two-minute lease or gain lease renewal before deployment in a real PSP environment.
-
-## Financial data flow
-
-```text
-PaymentIntent confirmed and authorized
-    -> processor capture (stable operation idempotency key)
-    -> PaymentIntent + PaymentAttempt + Capture + LedgerJournal + outbox event
-       committed in one local database transaction
-
-Refund requested
-    -> lock PaymentIntent and merchant ledger accounts
-    -> reserve refund amount (pending balance first, then available)
-    -> create Refund(pending) + reservation journal + refund.created event
-       committed together
-    -> call simulated processor with stable refund ID as idempotency key
-    -> on success: Refund(succeeded) + amount_refunded update
-       + completion journal + refund.updated event committed together
-    -> on ambiguous processor error: keep refund pending and funds reserved
-
-Settlement batch
-    -> lock pending/available ledger accounts
-    -> move current positive merchant_pending balance to merchant_available
-    -> mark the batch's capture records as settled
-    -> persist batch + balanced journal together
-
-Payout
-    -> lock merchant_available and payout-in-transit accounts
-    -> reserve available funds into merchant_payout_in_transit
-    -> persist payout + journal together
-    -> explicit local simulation marks payout paid
-    -> move in-transit amount out and create payout.paid outbox event
+```mermaid
+flowchart TB
+    subgraph Process[PayRail process]
+      API[HTTP API and middleware]
+      SVC[Payment / webhook / financial services]
+      PROC[Processor interface]
+      SIM[Simulated processor]
+      WH[Webhook fan-out and delivery workers]
+      REC[Reconciliation worker]
+      MET[Prometheus metrics]
+      API --> SVC
+      SVC <--> PROC
+      PROC <--> SIM
+      SVC --> MET
+      WH --> MET
+      REC --> MET
+    end
+    DB[(Repository\nIn-memory or PostgreSQL)]
+    API <--> DB
+    SVC <--> DB
+    WH <--> DB
+    REC <--> DB
+    OUT[Merchant webhook receiver]
+    WH -->|Signed HTTP POST| OUT
+    MON[Prometheus scraper] -->|GET /metrics| MET
 ```
 
-## Domain model
+### Responsibilities
 
-- `Capture`: one final capture record per PaymentIntent in this version, including gross amount, fee, net amount, and optional settlement batch. It can be inspected at `GET /v1/payment_intents/{id}/capture`.
-- `Refund`: one full or partial refund. `pending` means funds are reserved locally while the processor outcome is unresolved; `succeeded` means the simulated processor completed it.
-- `LedgerJournalEntry`: an immutable journal containing balanced debit/credit lines.
-- `Balance`: a projection of ledger postings, not an independently mutable balance counter.
-- `SettlementBatch`: groups unsettled capture records and moves merchant funds from pending to available.
-- `Payout`: reserves available funds and later records the simulated completion of the bank transfer.
+| Component | Responsibility |
+|---|---|
+| `cmd/payrail` | Loads configuration, selects storage mode, wires services/workers, starts the HTTP server and coordinates graceful shutdown |
+| `internal/httpapi` | Declares routes, validates JSON, applies HTTP idempotency middleware and maps service errors to HTTP responses |
+| `internal/service` | Coordinates payment state transitions, processor calls, accounting transactions, webhook configuration and reconciliation |
+| `internal/processor` | Defines the processor contract and provides deterministic local outcomes and lookup methods |
+| `internal/domain` | Defines PaymentIntents, attempts, financial records, events and validation rules |
+| `internal/store` | Implements repository contracts, transactions, in-memory storage and PostgreSQL persistence/migrations |
+| `internal/worker` | Fans out outbox events, delivers webhook requests and reconciles uncertain processor operations |
+| `internal/webhook` | Creates and verifies timestamped HMAC-SHA256 signatures |
+| `internal/observability` | Exposes bounded-cardinality Prometheus text metrics |
+| `cmd/loadtest` | Acts as an HTTP client to measure complete create-and-confirm payment workflows |
 
-## Ledger accounts and postings
+## 2. Payment lifecycle
 
-All monetary values are integer minor units. The journal is the source of truth. Merchant credit-normal balances are derived as credits minus debits.
+A PaymentIntent is the aggregate representing the customer's overall attempt to pay. Each confirmation attempt is represented separately by a PaymentAttempt. This lets a declined attempt be recorded while the PaymentIntent remains available for a retry with another PaymentMethod.
 
-| Account | Owner | Normal side | Use |
-|---|---|---|---|
-| `processor_clearing` | `system` | Debit | Funds received/held in the simulated processor clearing account |
-| `merchant_pending` | Merchant | Credit | Captured net funds awaiting settlement |
-| `merchant_available` | Merchant | Credit | Funds eligible for payout |
-| `processing_fee_revenue` | `system` | Credit | Simulated processing fee |
-| `merchant_refund_payable` | Merchant | Credit | Merchant funds reserved for a pending refund |
-| `merchant_payout_in_transit` | Merchant | Credit | Merchant funds reserved for an initiated payout |
-
-Capture journal:
-
-```text
-Dr processor_clearing        gross capture
-Cr merchant_pending           gross capture - fee
-Cr processing_fee_revenue     fee
+```mermaid
+stateDiagram-v2
+    [*] --> requires_payment_method
+    requires_payment_method --> requires_action: confirm / action required
+    requires_payment_method --> processing: confirm / authorization starts
+    requires_payment_method --> requires_payment_method: decline / attempt recorded
+    requires_action --> processing: complete_action (automatic confirmation)
+    requires_action --> requires_confirmation: complete_action (manual confirmation)
+    requires_confirmation --> processing: confirm
+    processing --> requires_capture: authorized / manual capture
+    processing --> succeeded: authorized + automatic capture
+    processing --> processing: ambiguous outcome / reconciliation pending
+    requires_capture --> processing: capture
+    requires_capture --> canceled: cancel
+    requires_confirmation --> canceled: cancel
+    requires_action --> canceled: cancel
+    requires_payment_method --> canceled: cancel
+    succeeded --> [*]
+    canceled --> [*]
 ```
 
-Refund reservation journal:
+`requires_action` is a simulated additional-authentication step, not a real 3-D Secure integration. In automatic capture mode, successful authorization is followed by capture. In manual capture mode, authorization produces `requires_capture`; a later capture request can capture the full or a smaller amount. This version supports one final capture per PaymentIntent.
 
-```text
-Dr merchant_pending           amount allocated from pending
-Dr merchant_available         remainder allocated from available
-Cr merchant_refund_payable    total refund amount
+### Typical automatic-capture sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant M as Merchant client
+    participant A as HTTP API
+    participant S as Payment service
+    participant R as Repository
+    participant P as Simulated processor
+    M->>A: POST /v1/payment_intents
+    A->>S: CreatePaymentIntent
+    S->>R: Save PaymentIntent + created event
+    R-->>S: Commit
+    A-->>M: 201 PaymentIntent
+    M->>A: POST /{id}/confirm
+    A->>S: Confirm
+    S->>R: Save processing state + attempt
+    R-->>S: Commit
+    S->>P: Authorize (stable operation key)
+    P-->>S: Authorized
+    S->>R: Save succeeded + capture + balanced journal + outbox event
+    R-->>S: Commit
+    A-->>M: 200 succeeded PaymentIntent
 ```
 
-Refund completion journal:
+The sequence intentionally has a local commit before the processor call and another local commit after the processor result. This makes an in-flight operation visible to recovery if the process fails between those steps.
 
-```text
-Dr merchant_refund_payable    refund amount
-Cr processor_clearing         refund amount
+## 3. Persistence boundaries
+
+The repository abstraction has in-memory and PostgreSQL implementations. PostgreSQL migrations are under `internal/store/migrations/` and are applied on startup in PostgreSQL mode.
+
+Important transactional boundaries:
+
+- Creating a PaymentIntent and inserting `payment_intent.created` into the outbox happen in one transaction.
+- PaymentIntent and PaymentAttempt state changes are committed with their corresponding outbox event when an event is emitted.
+- A successful capture commits PaymentIntent, PaymentAttempt, Capture, ledger journal and `payment_intent.succeeded` event together.
+- Reserving a refund commits the pending Refund, reservation journal, PaymentIntent refund-pending amount and `refund.created` event together before the processor refund call.
+- Completing a refund commits its succeeded state, completion journal and `refund.updated` event together.
+- Settlement and payout transitions commit their records and balanced journals together. A paid payout also writes `payout.paid` to the outbox.
+
+The outbox closes the local dual-write gap between changing database state and recording the event that must eventually be published. It does not make the database transaction and the remote HTTP delivery atomic.
+
+## 4. Transactional outbox and webhooks
+
+The outbox and webhook delivery queue are separate stages. An outbox event is fanned out into one delivery per enabled endpoint subscribed to that event type. Each delivery then has its own retry lifecycle.
+
+```mermaid
+flowchart TD
+    TX[Business transaction] -->|aggregate update + event insert| OB[(Outbox event)]
+    OB --> CLAIM[Fan-out worker claims event]
+    CLAIM --> MATCH[Find enabled matching endpoints]
+    MATCH --> CREATE[Create one delivery per endpoint]
+    CREATE --> QUEUE[(Webhook deliveries)]
+    QUEUE --> D[Delivery worker claims delivery]
+    D --> SIGN[Sign exact event body]
+    SIGN --> SEND[HTTP POST]
+    SEND -->|2xx| DONE[delivered]
+    SEND -->|network error / non-2xx| RETRY[Retry with capped backoff + jitter]
+    RETRY -->|attempt limit exhausted| DLQ[dead_letter]
+    DLQ -->|manual replay| QUEUE
 ```
 
-Settlement journal:
+Key semantics:
 
-```text
-Dr merchant_pending
-Cr merchant_available
+- An outbox event marked `dispatched` has completed endpoint fan-out; that does not mean all endpoints have acknowledged delivery.
+- A delivery is marked `delivered` after a 2xx response. Network failures and non-2xx responses are retried.
+- Exhausted deliveries enter `dead_letter` and can be replayed manually. Replay retains previous attempt records.
+- The delivery contract is **at least once**, not exactly once. A receiver can receive an event even if PayRail crashes before persisting the acknowledgement.
+- Consumers should verify the signature and deduplicate on the stable event ID. The example receiver uses an in-memory deduplication map only; production consumers need durable deduplication in the same transaction as their business effect.
+
+Supported event types are:
+
+- `payment_intent.created`
+- `payment_intent.requires_action`
+- `payment_intent.payment_failed`
+- `payment_intent.processing`
+- `payment_intent.amount_capturable_updated`
+- `payment_intent.succeeded`
+- `payment_intent.canceled`
+- `refund.created`
+- `refund.updated`
+- `payout.paid`
+
+Webhook signatures use `PayRail-Signature: t=<unix_timestamp>,v1=<hex_hmac_sha256>`. The HMAC input is the timestamp, a period, and the exact raw request body bytes. Retries preserve the event body and event ID but generate a fresh timestamp/signature.
+
+## 5. Reconciliation and uncertain processor outcomes
+
+A processor timeout does not prove that the operation failed. The processor may have completed the authorization, capture or refund while the response was lost. PayRail keeps the local state unresolved and asks the processor adapter for the authoritative outcome later.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant API as API service
+    participant DB as Repository
+    participant PSP as Processor adapter
+    participant W as Reconciliation worker
+    API->>DB: Persist processing/pending state + stable operation key
+    API->>PSP: Authorize / capture / refund
+    PSP->>PSP: Record successful operation
+    PSP--xAPI: Response lost / ambiguous error
+    API->>DB: Mark operation eligible now
+    Note over DB,W: Fresh operations have a grace period; unresolved retries use persisted backoff.
+    W->>DB: Claim eligible work with owner lease
+    W->>PSP: Lookup by original operation key
+    alt Operation found
+      PSP-->>W: Authoritative result
+      W->>DB: Apply result and finalize state/accounting/event
+    else Operation not found
+      PSP-->>W: Not found
+      W->>PSP: Re-submit exact operation with same key
+      PSP-->>W: Result or another ambiguous outcome
+      W->>DB: Finalize or schedule retry with backoff
+    end
 ```
 
-Payout initiation journal:
+Implementation details:
 
-```text
-Dr merchant_available
-Cr merchant_payout_in_transit
+- A `processing` PaymentIntent or `pending` refund is persisted before the processor operation begins.
+- A 30-second `reconcile_after` grace period prevents the worker from racing an ordinary in-flight API request. When the API call returns ambiguously, the operation is made immediately eligible.
+- PostgreSQL workers claim candidates with `FOR UPDATE SKIP LOCKED` and owner/expiry leases. The default claim lease is two minutes; claims are released after a pass. The lease is not renewed during a long-running handler.
+- Unresolved operations use persisted exponential retry backoff from 5 seconds to a 5-minute cap.
+- Reconciliation looks up the original operation key first. If not found, it re-submits the exact operation using the same key. This depends on processor-side idempotency semantics.
+- PaymentIntent writes use optimistic concurrency (`version` compare-and-swap). Refund completion is idempotent for the same processor reference, preventing duplicate journals and events when API and worker completion overlap.
+
+The simulator's operation cache is process-local. The E2E runner exercises fault recovery before restarting PayRail; the system does not claim that the simulated processor's lookup records survive a restart.
+
+## 6. Financial ledger and money movement
+
+Amounts are stored as integer minor units. The demo merchant is `merch_demo`. The ledger journal is the source of truth; balances are calculated from its postings rather than maintained as mutable counters.
+
+```mermaid
+flowchart LR
+    CAP[Successful capture] --> PEND[merchant_pending]
+    CAP --> FEE[processing_fee_revenue]
+    PEND -->|settlement batch| AVAIL[merchant_available]
+    PEND -->|refund reservation| REF[merchant_refund_payable]
+    AVAIL -->|refund reservation| REF
+    REF -->|processor refund succeeds| CLR[processor_clearing]
+    AVAIL -->|payout created| TRANSIT[merchant_payout_in_transit]
+    TRANSIT -->|mark payout paid| CLR
 ```
 
-Payout completion journal:
+### Ledger accounts
 
-```text
-Dr merchant_payout_in_transit
-Cr processor_clearing
-```
+| Account code | Owner | Role |
+|---|---|---|
+| `processor_clearing` | `system` | Simulated processor funds held/paid out |
+| `merchant_pending` | Merchant | Net capture proceeds awaiting settlement |
+| `merchant_available` | Merchant | Funds available for payout |
+| `processing_fee_revenue` | `system` | Illustrative processing fee |
+| `merchant_refund_payable` | Merchant | Funds reserved for an unresolved refund |
+| `merchant_payout_in_transit` | Merchant | Funds reserved for a pending payout |
 
-Every journal is validated for debit/credit balance and then checked by the repository against the exact accounts and amounts expected for that operation. A mathematically balanced journal posted to the wrong accounts is rejected. PostgreSQL stores journal headers, account rows, and posting rows. The repository exposes insert operations, not update/delete operations, for journal entries. Balances are calculated by aggregating postings.
+For a successful INR 499.00 capture at the default 2.90% fee (`290` basis points):
 
-## Processing fees
+| Posting | Debit | Credit |
+|---|---:|---:|
+| `processor_clearing` | 49,900 | - |
+| `merchant_pending` | - | 48,453 |
+| `processing_fee_revenue` | - | 1,447 |
+| **Total** | **49,900** | **49,900** |
 
-The default local simulator fee is 290 basis points (2.90%), configurable through `PROCESSING_FEE_BPS` from 0 to 10000. It is rounded half-up in minor units and is explicitly an educational assumption, not Stripe pricing or a real payment method's fee. The capture record stores gross, fee, and net amounts.
+Refunds use a two-stage accounting model. The reservation journal removes funds from pending/available merchant balances and credits `merchant_refund_payable`. Only after processor success does the completion journal debit that payable and credit processor clearing. If the outcome is ambiguous, the reservation remains in place until reconciliation resolves it.
 
-## Refund reservation and idempotency
+Settlement is a manual, immediate simulation that moves the current positive `merchant_pending` balance to `merchant_available`. Payout creation reserves available funds in `merchant_payout_in_transit`; `POST /v1/payouts/{id}/mark_paid` simulates the later bank-transfer completion. Neither operation talks to a real bank.
 
-A refund is reserved before calling the simulated processor. The repository transaction locks the PaymentIntent and merchant ledger accounts, checks that the amount does not exceed the captured amount remaining after successful and pending refunds, verifies the pending-balance allocation, increments `amount_refund_pending`, inserts a pending refund, posts the reservation journal, and inserts `refund.created`.
+Every journal must balance debits and credits, and repository checks also validate that the postings match the expected accounts and amounts for that operation. The application exposes journal insertion, not journal update/delete operations.
 
-The processor request uses the stable refund ID as its idempotency key. The simulated processor caches the result and rejects key reuse with different parameters. On success, a second repository transaction moves the reserved amount out of refund payable, updates PaymentIntent refund totals, marks the Refund succeeded, posts the completion journal, and inserts `refund.updated`.
+## 7. Concurrency model
 
-An error from the processor is treated as an unknown outcome rather than a definitive failure: the refund remains pending and its funds remain reserved. The reservation is initially ineligible for 30 seconds, so the reconciliation worker does not compete with the still-running API processor call. Once the API receives an ambiguous error, it marks the reservation immediately eligible. The worker claims due refunds with an expiring lease and persists exponential retry backoff when the processor lookup/replay is unsuccessful. If no authoritative processor result exists, the refund remains pending with funds reserved. Repository finalization is idempotent for the same processor reference: a concurrent second finalizer becomes a no-op and cannot insert another completion journal or outbox event; a different processor reference is rejected.
+Two controls solve different problems:
 
-## Settlement and payout simulation
+1. **Optimistic concurrency on PaymentIntents.** A mutation writes only if the persisted `version` equals the revision it read. A stale writer receives a conflict. This coordinates independent PayRail services/processes when they share PostgreSQL.
+2. **Leases for background work.** Outbox, delivery and reconciliation workers claim rows with an owner and expiry. PostgreSQL `FOR UPDATE SKIP LOCKED` allows separate workers to claim different rows without blocking on the same candidate.
 
-This project uses one demo merchant, `merch_demo`. A settlement batch immediately moves the current positive pending ledger balance to available. Its amount is based on the ledger balance after any refund reservations, rather than simply summing gross capture amounts. The repository locks merchant balance accounts and capture rows before committing the batch and journal. It also verifies that the pending-balance snapshot and complete unsettled-capture set have not changed since the service prepared the batch; stale snapshots are rejected and can be retried.
+The in-memory repository implements equivalent synchronization with mutexes for local tests, but it cannot coordinate multiple processes.
 
-Payout creation locks the available and in-transit accounts and checks the requested amount against the ledger-derived available balance. It reserves funds by moving them into `merchant_payout_in_transit`. `POST /v1/payouts/{id}/mark_paid` is an explicit simulation operation; it does not contact a bank. Completion creates `payout.paid` in the outbox.
+## 8. Observability and load testing
 
-## API additions
+`GET /metrics` exports Prometheus text metrics for HTTP request counts by route/method/status, webhook attempt outcomes/durations, retries, dead letters, worker errors, reconciliation outcomes and fault injections. Labels are bounded: resource IDs, customer information, raw paths and payment amounts are not used as metric labels.
 
-- `GET /v1/payment_intents/{id}/capture`
-- `POST /v1/refunds`
-- `GET /v1/refunds/{id}`
-- `GET /v1/payment_intents/{id}/refunds`
-- `GET /v1/balance`
-- `GET /v1/ledger/journals`
-- `POST /v1/settlement_batches`
-- `GET /v1/settlement_batches/{id}`
-- `POST /v1/payouts`
-- `GET /v1/payouts/{id}`
-- `POST /v1/payouts/{id}/mark_paid`
+`cmd/loadtest` behaves like an external merchant client. It creates one PaymentMethod per worker and repeatedly creates and confirms automatic-capture PaymentIntents over HTTP. It reports setup, warm-up, measurement and drain separately, along with end-to-end and per-operation latency percentiles. It measures the local simulator and the selected storage mode, not production processor/network capacity.
 
-All POST operations are wrapped by the existing API idempotency middleware. Refund and payout state changes also use stable operation IDs in the simulated processor where applicable.
+See [the benchmarking guide](benchmarking.md) and [recorded results](benchmark-results.md).
 
-## PostgreSQL schema additions
+## 9. Operational startup and configuration
 
-Migration `003_financial_core.sql` adds:
+- Default bind: `127.0.0.1:8080`.
+- Default storage: in-memory. Set `DATABASE_URL` in a PostgreSQL-enabled binary to select PostgreSQL.
+- Compose publishes PayRail and PostgreSQL on host loopback addresses.
+- PostgreSQL startup uses a 10-second connection-ping budget and a separate 60-second migration budget, under a 75-second application startup context.
+- The server uses bounded read-header, read, write and idle timeouts and performs graceful shutdown.
+- `POST /debug/faults` is absent unless `PAYRAIL_ENABLE_FAULT_INJECTION=true`; when enabled, the application exits at startup if `HOST` is not loopback.
 
-- Merchant ID and refund totals to `payment_intents`.
-- `captures` and `refunds`.
-- `ledger_accounts`, `ledger_journal_entries`, and `ledger_postings`.
-- `settlement_batches` and `payouts`.
-- Constraints on non-negative amounts, refund totals, balanced journal validation in the application, unique references, and capture/batch relationships.
+## 10. Known limitations
 
-The capture/payment state/event, refund reservation, refund completion, settlement, payout creation, and payout completion each persist their related records in database transactions.
-
-## Optimistic PaymentIntent concurrency
-
-`PaymentIntent.Version` is an internal revision token (`json:"-"`), not a public API field. New PaymentIntents start at version 1. A repository update includes the revision observed by the caller. PostgreSQL executes an update equivalent to:
-
-```sql
-UPDATE payment_intents
-SET ..., version = version + 1
-WHERE id = $1 AND version = $expected_version;
-```
-
-If no row is updated, the repository returns `ErrConflict`. The in-memory repository performs the same compare-and-swap check while holding its mutex. `PaymentService` no longer holds one process-wide mutex around all mutations: unrelated payments can progress concurrently, and separate application instances are coordinated by the shared database revision. The financial repository also increments the PaymentIntent version when refund totals change. Migration `006_payment_intent_versions.sql` adds the column.
-
-Tests use two independent service instances sharing a repository, synchronized so both read the same revision before racing. They assert one winner, one stale-writer conflict, and one resulting capture/journal. An opt-in PostgreSQL integration test in `internal/store/postgres_concurrency_integration_test.go` exercises two independent repository pools and verifies both compare-and-swap rejection and transaction rollback. Run it against a disposable database with `PAYRAIL_TEST_DATABASE_URL=... go test -tags postgres ./internal/store`.
-
-## Load testing
-
-`cmd/loadtest` acts as an external merchant client. It creates one successful simulated card PaymentMethod per worker, then repeatedly creates and confirms PaymentIntents over HTTP. It reports complete payments/second, HTTP requests/second, end-to-end P50/P95/P99 latency, and failures. A unique cryptographic run ID scopes its idempotency keys, so repeated benchmark invocations do not replay records from earlier runs. The measured sweep and its limitations are documented in `docs/benchmark-results.md`; execution instructions are in `docs/benchmarking.md`.
-
-## Current limitations
-
-- The PostgreSQL migration and runtime paths have not been executed in this environment because Docker/PostgreSQL and outbound Go module downloads are unavailable. Run `docker compose up --build` locally to verify the pgx driver, migrations, optimistic version updates, and real transaction behaviour.
-- The optional pgx driver is build-tagged (`postgres`). The starting project ZIP does not include `go.sum`; this environment could not reach the Go module proxy to generate it.
-- The financial model has one demo merchant (`merch_demo`) and no merchant authentication/authorization. Do not expose these endpoints to untrusted callers.
-- One final capture per PaymentIntent is supported. Multicapture is not implemented.
-- Processing fees are illustrative, percentage-only, and configurable; they are not Stripe pricing.
-- Settlement is immediate and manual. Payout completion is simulated; no bank or payment processor payout API is called.
-- Refunds with ambiguous processor outcomes remain pending with funds reserved until the reconciliation worker finds an authoritative processor result.
-- The simulated processor is idempotent and queryable for authorization, capture, and refund operation keys. Its records are process-local and do not survive simulator restart.
-- The ledger does not yet model disputes, chargebacks, reserves, payout failures, taxes, negative-balance recovery, or bank-statement reconciliation.
-- Payment and refund reconciliation use persisted eligibility, two-minute PostgreSQL worker leases, and bounded exponential retry backoff, but do not renew claims. The simulator remains process-local and production PSP idempotency/lookup semantics must be verified with a real adapter.
+- Only the simulated card processor exists; no real PSP contract is exercised.
+- The simulator's lookup cache is not durable across PayRail restarts.
+- The application models one demo merchant and has no merchant authentication or tenant isolation.
+- PostgreSQL idempotency reservations and final cached HTTP responses are not one atomic unit with every payment operation. A crash in the completion gap can leave a durable in-progress key requiring operational recovery.
+- Reconciliation leases are not renewed; handlers must remain bounded below the lease duration.
+- Webhook delivery is at least once, and the consumer must deduplicate.
+- The sample webhook receiver's event-ID deduplication is process-local.
+- Fee, settlement and payout behaviour are illustrative; no real bank or accounting integrations exist.

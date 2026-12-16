@@ -1,5 +1,7 @@
 # Implementation 07 benchmark artifacts
 
-These JSON files are the raw reports from the exploratory local sweep summarized in `../../docs/benchmark-results.md`.
+This directory contains the raw JSON reports for the historical exploratory in-memory load-test sweep summarized in [`../../docs/benchmark-results.md`](../../docs/benchmark-results.md).
 
-Each file records one five-second run with the named worker concurrency. The API and load-test client ran on the same local machine using in-memory storage and the simulated processor. These files are measurement artifacts, not production SLOs or capacity guarantees.
+Each file represents one five-second measurement at the concurrency level encoded in its filename. The API and `cmd/loadtest` client ran on the same machine. The workload used automatic capture and the deterministic simulated processor.
+
+These files are retained for historical comparison and reproducibility. They are not production SLOs, a capacity guarantee, or a direct comparison point for the later PostgreSQL-backed repeated E2E run.

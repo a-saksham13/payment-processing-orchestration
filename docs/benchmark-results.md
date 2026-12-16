@@ -1,53 +1,74 @@
-# PayRail exploratory benchmark results
+# Recorded benchmark results
 
-## Scope and environment
+This page records two local experiments that use different configurations. They are useful project snapshots, not production capacity claims. Do not compare their raw rates as if the test conditions were identical.
 
-This is one short, local exploratory sweep recorded on 2026-12-08. It is useful for seeing the throughput/latency trade-off as client concurrency increases; it is **not** a production capacity claim.
+## 1. Latest full E2E run — December 16, 2026
 
-- Application: PayRail built from this project revision
-- Storage: in-memory repository
-- Processor: local simulated processor, successful card scenario
-- Client: `cmd/loadtest`, using the HTTP API (not direct service calls)
-- Go: `go1.23.2`
-- `runtime.NumCPU()`: 5
-- Host: same local machine ran the API and load-test client
-- Payment amount: 49,900 minor INR units (₹499.00)
-- Capture: automatic
-- Measurement duration: 5 seconds per run
-- Each concurrency level used a fresh PayRail process and a unique load-test run ID
+**Result: PASS.** This run exercised the complete Windows/PostgreSQL E2E workflow and included a repeated load-test sweep.
 
-## Results
+### Environment
 
-| Concurrent workers | Successful payments | Failed payments | Payments/sec | API requests/sec | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+| Item | Value |
+|---|---|
+| Run | `20261216-140656-451` |
+| Operating system | Windows 10.0.26300.0 |
+| PowerShell | 5.1.26100.10248 |
+| Go | `go1.27.4 windows/amd64` |
+| Docker | `29.10.2` |
+| Storage | PostgreSQL 16 via Docker Compose |
+| API | Loopback, dynamically selected port |
+| Workload | Successful simulated card payment, automatic capture, INR 49,900 minor units |
+| Warm-up | 3 seconds per repetition |
+| Measurement | 10 seconds per repetition |
+| Repetitions | 3 per concurrency level |
+| Concurrency | 1, 5 and 10 workers |
+
+### Median results
+
+| Workers | Successful payments across 3 runs | Failed payments | Payments/sec (median) | P50 (ms) | P95 (ms) | P99 (ms) | Create P99 (ms) | Confirm P99 (ms) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 4,013 | 0 | 802.45 | 1,605.31 | 0.77 | 3.88 | 6.20 | 15.46 |
-| 5 | 7,763 | 0 | 1,552.29 | 3,105.78 | 2.65 | 7.64 | 11.48 | 34.77 |
-| 10 | 10,339 | 0 | 2,066.89 | 4,137.17 | 3.90 | 11.71 | 17.41 | 44.93 |
-| 25 | 11,065 | 0 | 2,211.21 | 4,430.42 | 9.85 | 24.19 | 34.73 | 74.27 |
-| 50 | 11,495 | 0 | 2,297.40 | 4,612.78 | 20.82 | 40.93 | 52.05 | 136.73 |
+| 1 | 930 | 0 | 31.20 | 31.35 | 38.51 | 47.87 | 9.29 | 38.58 |
+| 5 | 2,754 | 0 | 94.90 | 51.58 | 61.57 | 73.38 | 12.29 | 62.83 |
+| 10 | 2,623 | 0 | 85.30 | 116.39 | 136.28 | 151.20 | 20.28 | 140.26 |
 
-All five runs completed without failed payment operations.
+The median P99 ranges across the three individual measurements were:
 
-## Interpretation
+| Workers | Lowest observed P99 (ms) | Highest observed P99 (ms) |
+|---:|---:|---:|
+| 1 | 41.57 | 50.31 |
+| 5 | 71.54 | 90.54 |
+| 10 | 143.76 | 160.41 |
 
-- Throughput increased as concurrency increased, but gains became small between 25 and 50 workers.
-- Tail latency increased substantially: P99 rose from 6.20 ms at one worker to 52.05 ms at 50 workers.
-- This suggests the local application/host is approaching a saturation point for this workload. The data does not, by itself, identify the exact bottleneck.
-- The API is using in-memory storage and a simulated processor. PostgreSQL query costs, network latency to a real PSP, TLS, bank processing, webhook delivery, and production infrastructure are not represented.
-- The API and load generator share a machine, so they compete for CPU and memory.
-- Each measurement is only five seconds and was run once. A more rigorous benchmark would include warm-up, several repetitions, medians and confidence intervals, CPU/memory profiles, and a PostgreSQL-backed run.
+### Interpretation
 
-Do not conclude that 50 workers is optimal or that PayRail can sustain the measured rate in production. Treat these results as a baseline for the next experiment.
+- Throughput increased from one to five workers, but fell slightly at ten workers.
+- P99 latency rose as concurrency increased, especially at ten workers.
+- Confirmation requests account for most of the end-to-end tail latency in these runs.
+- The values indicate a useful follow-up area for profiling the local system; they do not identify a single bottleneck by themselves.
+- The benchmark uses a local simulated processor and the API/load generator share a machine. It does not indicate how a real PSP or bank integration would perform.
 
-## Reproducing the sweep
+### E2E coverage
 
-Start a fresh PayRail process for each concurrency level so in-memory state does not grow across the whole sweep. For example:
+The runner reported PASS for Go unit tests, race tests, vet, PostgreSQL-tagged integration tests, API/receiver/load-test builds, PostgreSQL startup, idempotency replay and fingerprint conflicts, successful and declined payment scenarios, simulated additional authentication, manual confirmation and partial capture, cancellation, ambiguous authorization reconciliation, injected authorization/capture/refund response-loss recovery, webhook fan-out/retry/dead-letter/replay, refund accounting, settlement and payout invariants, persistence across API restart, Prometheus metrics, and the benchmark sweep.
 
-```bash
-go build -o payrail ./cmd/payrail
+The final checks also passed: outbox pending/processing count reached zero; no PaymentIntents remained in `processing`; no refunds remained pending; no unbalanced journals were found; and no unexpected reconciliation worker errors were logged.
 
-go run ./cmd/loadtest -duration 30s -concurrency 1  -json results-c1.json
-# Restart PayRail, then repeat with 5, 10, 25, and 50 workers.
-```
+The full evidence bundle was generated as `PayRail-E2E-Results-20261216-140656-451.zip` by the E2E runner. It is not included in this source repository.
 
-The load-test tool generates a unique run ID and includes it in every idempotency key. That prevents a later benchmark invocation from replaying an earlier run's cached HTTP response.
+## 2. Earlier exploratory in-memory run — December 8, 2026
+
+This earlier experiment used an in-memory repository, five-second measurements, one run per concurrency value, Go 1.23.2 and the same machine for API and load-test client. It is retained as historical context only.
+
+| Workers | Successful payments | Failed payments | Payments/sec | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 4,013 | 0 | 802.45 | 0.77 | 3.88 | 6.20 | 15.46 |
+| 5 | 7,763 | 0 | 1,552.29 | 2.65 | 7.64 | 11.48 | 34.77 |
+| 10 | 10,339 | 0 | 2,066.89 | 3.90 | 11.71 | 17.41 | 44.93 |
+| 25 | 11,065 | 0 | 2,211.21 | 9.85 | 24.19 | 34.73 | 74.27 |
+| 50 | 11,495 | 0 | 2,297.40 | 20.82 | 40.93 | 52.05 | 136.73 |
+
+The earlier run showed diminishing throughput gains and rising tail latency as concurrency increased. Because it used in-memory storage, a shorter single repetition and a different Go/tooling environment, it is not directly comparable with the December 16 PostgreSQL run.
+
+## 3. Reproduction
+
+Follow [`benchmarking.md`](benchmarking.md) for the current command-line options and the Windows E2E runner. Keep the environment and storage mode consistent when comparing future builds. Retain the raw per-repetition JSON and summary CSV/JSON alongside any benchmark conclusion.

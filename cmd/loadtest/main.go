@@ -1,8 +1,7 @@
 // Command loadtest runs a repeatable, bounded end-to-end payment API load test.
 // It creates one simulated payment method per worker, optionally runs a
 // discarded warm-up phase, then repeatedly creates and confirms automatic-
-// capture PaymentIntents during the measured phase. It is intended for local
-// learning and benchmarking only.
+// capture PaymentIntents during the measured phase.
 package main
 
 import (

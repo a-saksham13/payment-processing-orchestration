@@ -21,6 +21,7 @@ The load test is deliberately a separate executable, so it behaves like an exter
 ```bash
 go run ./cmd/loadtest \
   -base-url http://127.0.0.1:8080 \
+  -warmup 5s \
   -duration 30s \
   -concurrency 10 \
   -amount 49900 \
@@ -31,14 +32,17 @@ go run ./cmd/loadtest \
 Or use the Makefile target:
 
 ```bash
-BASE_URL=http://127.0.0.1:8080 DURATION=30s CONCURRENCY=10 REPORT=benchmark-results.json make loadtest
+BASE_URL=http://127.0.0.1:8080 WARMUP=5s DURATION=30s CONCURRENCY=10 REPORT=benchmark-results.json make loadtest
 ```
 
 The tool reports:
 
+- setup duration separately from warm-up, measurement and drain;
+- warm-up successes and failures separately (warm-up requests are excluded from measured results);
 - successful complete payments per second;
 - API requests per second (create and confirm calls, including requests that fail);
 - end-to-end create-plus-confirm payment latency P50, P95 and P99 (computed from fully successful payments only);
+- separate PaymentIntent-create and confirmation request P50, P95 and P99 latency, to help isolate which API operation creates a tail-latency outlier;
 - minimum and maximum end-to-end latency for fully successful payments;
 - failed payment operations and one representative error;
 - the measured duration, drain duration, and total wall-clock duration separately.
@@ -47,13 +51,17 @@ Each invocation generates a cryptographically random run ID and includes it in c
 
 The amount is expressed in the currency's minor unit. For INR, `49900` means ₹499.00. The benchmark uses the simulator's `success` scenario and automatic capture. It does not represent bank-network performance or a Stripe production environment.
 
+A warm-up uses the same worker count and request shape as the measured phase, but has a distinct run ID and idempotency-key namespace. Warm-up payments are discarded from measurement statistics. The measurement phase starts only after the warm-up workflows have drained, so warm-up requests cannot overlap with measured requests. The end-to-end latency distribution includes fully completed workflows that started before the measurement deadline and finished during drain; drain duration is reported separately.
+
 ## A useful concurrency sweep
 
-Run the same duration and amount with different concurrency settings, for example 1, 5, 10, 25 and 50. Save each JSON report under a distinct name. Compare throughput and tail latency rather than throughput alone. If throughput stops increasing while P95/P99 latency rises, the application or host may be approaching saturation.
+Run a warm-up followed by at least three independent measured repetitions at each concurrency. The automated runner defaults to a 3-second warm-up, three 10-second repetitions, and concurrency 1, 5 and 10. It writes one raw JSON file per repetition plus `benchmark-summary.json` and `benchmark-summary.csv`. The summary uses medians across repetitions for throughput, P50/P95/P99, create/confirm P99 and drain time; it also retains the observed P99 minimum and maximum.
+
+Compare throughput and tail latency rather than throughput alone. If throughput stops increasing while P95/P99 latency rises, the application or host may be approaching saturation. A single repetition is useful for debugging but should not be used to infer capacity.
 
 Keep the host, Go version, storage mode, database configuration and benchmark duration constant when comparing runs. Restart PayRail between short in-memory sweep runs if you want each result to start with a clean repository. Do not compare an in-memory run with a PostgreSQL run as though they were the same workload.
 
-An initial local sweep is recorded in [`benchmark-results.md`](benchmark-results.md). It is deliberately labelled exploratory: it uses one short run per concurrency level, with the API and client sharing the same machine. Do not treat it as a capacity commitment.
+An earlier local sweep is recorded in [`benchmark-results.md`](benchmark-results.md). It is deliberately labelled exploratory: it uses one short run per concurrency level, with the API and client sharing the same machine. Do not treat it as a capacity commitment.
 
 ## Reliability checks
 
@@ -92,4 +100,4 @@ Use measurements to identify bottlenecks and formulate the next experiment, not 
 
 ## Automated end-to-end runner
 
-The Windows PowerShell runner in `scripts/Invoke-PayRailE2E.ps1` validates the complete stack using disposable databases. It separates JSON report creation from the benchmark's zero-failure result, then waits up to 90 seconds for the transactional outbox's `pending` and `processing` counts to reach zero before taking the final snapshot. A non-empty backlog is an explicit failure, rather than being hidden by an immediate API shutdown.
+The Windows PowerShell runner in `scripts/Invoke-PayRailE2E.ps1` validates the complete stack using disposable databases. PostgreSQL connection ping and schema migration have separate deadlines; each migration error identifies the migration version, operation stage and elapsed time. The runner separates JSON report creation from the benchmark's zero-failure result, then waits up to 90 seconds for the transactional outbox's `pending` and `processing` counts to reach zero before taking the final snapshot. A non-empty backlog is an explicit failure, rather than being hidden by an immediate API shutdown.

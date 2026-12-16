@@ -18,6 +18,16 @@ import (
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
+const (
+	// PostgresPingTimeout bounds initial connection validation.
+	PostgresPingTimeout = 10 * time.Second
+	// PostgresMigrationTimeout gives a fresh database time to apply the complete schema.
+	PostgresMigrationTimeout = 60 * time.Second
+	// PostgresInitializationTimeout is the outer budget required by callers. It
+	// must exceed the sequential ping and migration budgets.
+	PostgresInitializationTimeout = 75 * time.Second
+)
+
 // PostgresRepository is the durable implementation of the payment, outbox,
 // and idempotency repositories. The pgx stdlib driver is registered by the
 // command when the binary is built with the postgres build tag.
@@ -41,17 +51,30 @@ func OpenPostgresRepository(ctx context.Context, connectionString string) (*Post
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(30 * time.Minute)
 
-	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	// Connection establishment and schema migration have different cost
+	// profiles. Keep the ping bounded, but do not reuse its short deadline for
+	// the complete migration set (especially on a brand-new integration DB).
+	pingCtx, cancelPing := context.WithTimeout(ctx, PostgresPingTimeout)
 	if err := db.PingContext(pingCtx); err != nil {
+		cancelPing()
 		_ = db.Close()
-		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
+		return nil, fmt.Errorf("connect to PostgreSQL (ping timeout %s): %w", PostgresPingTimeout, err)
 	}
+	cancelPing()
 
 	repository := &PostgresRepository{db: db}
-	if err := repository.runMigrations(pingCtx); err != nil {
+	migrationCtx, cancelMigrations := context.WithTimeout(ctx, PostgresMigrationTimeout)
+	migrationStarted := time.Now()
+	err = repository.runMigrations(migrationCtx)
+	cancelMigrations()
+	if err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("run database migrations: %w", err)
+		return nil, fmt.Errorf(
+			"run database migrations (budget %s, elapsed %s): %w",
+			PostgresMigrationTimeout,
+			time.Since(migrationStarted).Round(time.Millisecond),
+			err,
+		)
 	}
 	return repository, nil
 }
@@ -59,37 +82,42 @@ func OpenPostgresRepository(ctx context.Context, connectionString string) (*Post
 func (r *PostgresRepository) Close() error { return r.db.Close() }
 
 func (r *PostgresRepository) runMigrations(ctx context.Context) error {
+	bootstrapStarted := time.Now()
 	if _, err := r.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version TEXT PRIMARY KEY,
 		applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`); err != nil {
-		return err
+		return fmt.Errorf("initialize schema_migrations after %s: %w", time.Since(bootstrapStarted).Round(time.Millisecond), err)
 	}
 	entries, err := fs.Glob(migrationFiles, "migrations/*.sql")
 	if err != nil {
-		return err
+		return fmt.Errorf("list embedded migrations: %w", err)
 	}
 	sort.Strings(entries)
 	for _, path := range entries {
 		version := strings.TrimSuffix(strings.TrimPrefix(path, "migrations/"), ".sql")
+		migrationStarted := time.Now()
+		stage := "begin transaction"
 		script, err := migrationFiles.ReadFile(path)
 		if err != nil {
-			return err
+			return fmt.Errorf("read migration %s: %w", version, err)
 		}
 		tx, err := r.db.BeginTx(ctx, nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("migration %s %s after %s: %w", version, stage, time.Since(migrationStarted).Round(time.Millisecond), err)
 		}
 		// The transaction-scoped advisory lock prevents two application
 		// instances from applying the same migration simultaneously.
+		stage = "acquire advisory lock"
 		if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(731946201)`); err != nil {
 			_ = tx.Rollback()
-			return err
+			return fmt.Errorf("migration %s %s after %s: %w", version, stage, time.Since(migrationStarted).Round(time.Millisecond), err)
 		}
+		stage = "check migration history"
 		var exists bool
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&exists); err != nil {
 			_ = tx.Rollback()
-			return err
+			return fmt.Errorf("migration %s %s after %s: %w", version, stage, time.Since(migrationStarted).Round(time.Millisecond), err)
 		}
 		if exists {
 			_ = tx.Rollback()
@@ -98,24 +126,28 @@ func (r *PostgresRepository) runMigrations(ctx context.Context) error {
 		// Execute one statement at a time. This works with PostgreSQL drivers
 		// that use the extended query protocol, which rejects multi-command
 		// prepared statements.
-		for _, statement := range strings.Split(string(script), ";") {
+		stage = "execute statements"
+		for statementIndex, statement := range strings.Split(string(script), ";") {
 			statement = strings.TrimSpace(statement)
 			if statement == "" {
 				continue
 			}
 			if _, err = tx.ExecContext(ctx, statement); err != nil {
+				stage = fmt.Sprintf("execute statement %d", statementIndex+1)
 				break
 			}
 		}
 		if err == nil {
+			stage = "record migration history"
 			_, err = tx.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, version)
 		}
 		if err != nil {
 			_ = tx.Rollback()
-			return fmt.Errorf("apply migration %s: %w", version, err)
+			return fmt.Errorf("migration %s %s after %s: %w", version, stage, time.Since(migrationStarted).Round(time.Millisecond), err)
 		}
+		stage = "commit transaction"
 		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration %s: %w", version, err)
+			return fmt.Errorf("migration %s %s after %s: %w", version, stage, time.Since(migrationStarted).Round(time.Millisecond), err)
 		}
 	}
 	return nil

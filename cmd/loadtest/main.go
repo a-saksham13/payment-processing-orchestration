@@ -1,7 +1,8 @@
 // Command loadtest runs a repeatable, bounded end-to-end payment API load test.
-// It creates one simulated payment method per worker, then repeatedly creates
-// and confirms automatic-capture PaymentIntents until the configured duration
-// expires. It is intended for local learning and benchmarking only.
+// It creates one simulated payment method per worker, optionally runs a
+// discarded warm-up phase, then repeatedly creates and confirms automatic-
+// capture PaymentIntents during the measured phase. It is intended for local
+// learning and benchmarking only.
 package main
 
 import (
@@ -25,6 +26,7 @@ import (
 
 type config struct {
 	baseURL     string
+	warmup      time.Duration
 	duration    time.Duration
 	concurrency int
 	amount      int64
@@ -43,36 +45,58 @@ type paymentIntentResponse struct {
 }
 
 type workerResult struct {
-	latencies []time.Duration
-	requests  uint64
-	errors    uint64
-	sample    string
+	latencies        []time.Duration
+	createLatencies  []time.Duration
+	confirmLatencies []time.Duration
+	requests         uint64
+	errors           uint64
+	sample           string
+}
+
+type phaseResult struct {
+	result             workerResult
+	measurementElapsed time.Duration
+	drainElapsed       time.Duration
+	totalElapsed       time.Duration
 }
 
 type report struct {
-	RunID                 string    `json:"run_id"`
-	BaseURL               string    `json:"base_url"`
-	GoVersion             string    `json:"go_version"`
-	CPUs                  int       `json:"cpus"`
-	Concurrency           int       `json:"concurrency"`
-	ConfiguredDuration    string    `json:"configured_duration"`
-	ActualDurationSeconds float64   `json:"actual_duration_seconds"` // Measurement window, excluding drain.
-	DrainDurationSeconds  float64   `json:"drain_duration_seconds"`
-	TotalElapsedSeconds   float64   `json:"total_elapsed_seconds"`
-	AmountMinor           int64     `json:"amount_minor"`
-	Currency              string    `json:"currency"`
-	SuccessfulPayments    int       `json:"successful_payments"`
-	FailedPayments        uint64    `json:"failed_payments"`
-	HTTPRequests          uint64    `json:"http_requests"`
-	PaymentsPerSecond     float64   `json:"payments_per_second"`
-	HTTPRequestsPerSecond float64   `json:"http_requests_per_second"`
-	P50Milliseconds       float64   `json:"p50_ms"`
-	P95Milliseconds       float64   `json:"p95_ms"`
-	P99Milliseconds       float64   `json:"p99_ms"`
-	MinMilliseconds       float64   `json:"min_ms"`
-	MaxMilliseconds       float64   `json:"max_ms"`
-	ErrorSample           string    `json:"error_sample,omitempty"`
-	GeneratedAt           time.Time `json:"generated_at"`
+	RunID                          string    `json:"run_id"`
+	BaseURL                        string    `json:"base_url"`
+	GoVersion                      string    `json:"go_version"`
+	CPUs                           int       `json:"cpus"`
+	Concurrency                    int       `json:"concurrency"`
+	SetupDurationSeconds           float64   `json:"setup_duration_seconds"`
+	ConfiguredWarmup               string    `json:"configured_warmup"`
+	WarmupActualDurationSeconds    float64   `json:"warmup_actual_duration_seconds"`
+	WarmupDrainDurationSeconds     float64   `json:"warmup_drain_duration_seconds"`
+	WarmupSuccessfulPayments       int       `json:"warmup_successful_payments"`
+	WarmupFailedPayments           uint64    `json:"warmup_failed_payments"`
+	ConfiguredDuration             string    `json:"configured_duration"`
+	ActualDurationSeconds          float64   `json:"actual_duration_seconds"` // Measurement window, excluding drain.
+	DrainDurationSeconds           float64   `json:"drain_duration_seconds"`
+	MeasurementTotalElapsedSeconds float64   `json:"measurement_total_elapsed_seconds"`
+	TotalElapsedSeconds            float64   `json:"total_elapsed_seconds"` // Complete invocation, including setup and warm-up phases.
+	AmountMinor                    int64     `json:"amount_minor"`
+	Currency                       string    `json:"currency"`
+	SuccessfulPayments             int       `json:"successful_payments"`
+	FailedPayments                 uint64    `json:"failed_payments"`
+	HTTPRequests                   uint64    `json:"http_requests"`
+	PaymentsPerSecond              float64   `json:"payments_per_second"`
+	HTTPRequestsPerSecond          float64   `json:"http_requests_per_second"`
+	P50Milliseconds                float64   `json:"p50_ms"`
+	P95Milliseconds                float64   `json:"p95_ms"`
+	P99Milliseconds                float64   `json:"p99_ms"`
+	MinMilliseconds                float64   `json:"min_ms"`
+	MaxMilliseconds                float64   `json:"max_ms"`
+	CreateP50Milliseconds          float64   `json:"create_p50_ms"`
+	CreateP95Milliseconds          float64   `json:"create_p95_ms"`
+	CreateP99Milliseconds          float64   `json:"create_p99_ms"`
+	ConfirmP50Milliseconds         float64   `json:"confirm_p50_ms"`
+	ConfirmP95Milliseconds         float64   `json:"confirm_p95_ms"`
+	ConfirmP99Milliseconds         float64   `json:"confirm_p99_ms"`
+	ErrorSample                    string    `json:"error_sample,omitempty"`
+	GeneratedAt                    time.Time `json:"generated_at"`
 }
 
 type client struct {
@@ -97,58 +121,31 @@ func main() {
 		http:    &http.Client{Timeout: cfg.timeout},
 	}
 
-	results := make(chan workerResult, cfg.concurrency)
-	ready := sync.WaitGroup{}
-	ready.Add(cfg.concurrency)
-	start := make(chan struct{})
-	var runContext context.Context
-
+	// Provision worker PaymentMethods before warm-up so setup work is not
+	// accidentally included in either the warm-up or measurement statistics.
+	setupStarted := time.Now()
+	paymentMethods := make([]string, cfg.concurrency)
 	for workerID := 0; workerID < cfg.concurrency; workerID++ {
-		go func(workerID int) {
-			methodID, err := api.createPaymentMethod(context.Background(), runID, workerID)
-			if err != nil {
-				results <- workerResult{errors: 1, sample: "worker setup: " + err.Error()}
-				ready.Done()
-				return
-			}
-			ready.Done()
-			<-start
-			results <- api.runWorker(runID, workerID, methodID, cfg, runContext)
-		}(workerID)
-	}
-
-	ready.Wait()
-	started := time.Now()
-	var cancel context.CancelFunc
-	runContext, cancel = context.WithTimeout(context.Background(), cfg.duration)
-	close(start)
-
-	// Stop scheduling new payments exactly at the measurement deadline, but
-	// let each payment workflow already in progress finish with its own bounded
-	// context before gathering the final results.
-	<-runContext.Done()
-	measurementElapsed := time.Since(started)
-	combined := workerResult{}
-	for i := 0; i < cfg.concurrency; i++ {
-		result := <-results
-		combined.latencies = append(combined.latencies, result.latencies...)
-		combined.requests += result.requests
-		combined.errors += result.errors
-		if combined.sample == "" && result.sample != "" {
-			combined.sample = result.sample
+		setupCtx, cancelSetup := context.WithTimeout(context.Background(), cfg.timeout)
+		methodID, setupErr := api.createPaymentMethod(setupCtx, runID, workerID)
+		cancelSetup()
+		if setupErr != nil {
+			fmt.Fprintf(os.Stderr, "worker %d setup failed: %v\n", workerID, setupErr)
+			os.Exit(1)
 		}
+		paymentMethods[workerID] = methodID
 	}
-	cancel()
-	totalElapsed := time.Since(started)
-	if measurementElapsed <= 0 {
-		measurementElapsed = cfg.duration
-	}
-	drainElapsed := totalElapsed - measurementElapsed
-	if drainElapsed < 0 {
-		drainElapsed = 0
-	}
+	setupElapsed := time.Since(setupStarted)
 
-	generated := buildReport(runID, cfg, combined, measurementElapsed, drainElapsed, totalElapsed)
+	warmup := phaseResult{}
+	if cfg.warmup > 0 {
+		// A distinct phase run ID prevents idempotency keys from the warm-up
+		// phase being replayed during the measured phase.
+		warmup = runPhase(api, runID+"-warmup", runID, paymentMethods, cfg, cfg.warmup)
+	}
+	measurement := runPhase(api, runID+"-measure", runID, paymentMethods, cfg, cfg.duration)
+
+	generated := buildReport(runID, cfg, setupElapsed, warmup, measurement)
 	printReport(generated)
 	if cfg.jsonOutput != "" {
 		if err := writeJSON(cfg.jsonOutput, generated); err != nil {
@@ -156,8 +153,55 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	if generated.SuccessfulPayments == 0 || generated.FailedPayments > 0 {
+	if generated.SuccessfulPayments == 0 || generated.FailedPayments > 0 || generated.WarmupFailedPayments > 0 {
 		os.Exit(1)
+	}
+}
+
+// runPhase starts a synchronized set of workers, measures for duration, and
+// then waits for workflows already in progress to finish under their own
+// bounded contexts. The returned measurement excludes setup and drain time.
+func runPhase(api *client, phaseRunID, customerRunID string, paymentMethods []string, cfg config, duration time.Duration) phaseResult {
+	ctx, cancel := context.WithTimeout(context.Background(), duration)
+	defer cancel()
+	results := make(chan workerResult, len(paymentMethods))
+	ready := sync.WaitGroup{}
+	ready.Add(len(paymentMethods))
+	start := make(chan struct{})
+
+	for workerID, paymentMethodID := range paymentMethods {
+		go func(workerID int, methodID string) {
+			ready.Done()
+			<-start
+			results <- api.runWorker(phaseRunID, customerRunID, workerID, methodID, cfg, ctx)
+		}(workerID, paymentMethodID)
+	}
+	ready.Wait()
+	started := time.Now()
+	close(start)
+	<-ctx.Done()
+	measurementElapsed := time.Since(started)
+
+	combined := workerResult{}
+	for i := 0; i < len(paymentMethods); i++ {
+		result := <-results
+		combined.latencies = append(combined.latencies, result.latencies...)
+		combined.createLatencies = append(combined.createLatencies, result.createLatencies...)
+		combined.confirmLatencies = append(combined.confirmLatencies, result.confirmLatencies...)
+		combined.requests += result.requests
+		combined.errors += result.errors
+		if combined.sample == "" && result.sample != "" {
+			combined.sample = result.sample
+		}
+	}
+	totalElapsed := time.Since(started)
+	drainElapsed := totalElapsed - measurementElapsed
+	if drainElapsed < 0 {
+		drainElapsed = 0
+	}
+	return phaseResult{
+		result: combined, measurementElapsed: measurementElapsed,
+		drainElapsed: drainElapsed, totalElapsed: totalElapsed,
 	}
 }
 
@@ -172,6 +216,7 @@ func newRunID() (string, error) {
 func parseFlags() config {
 	var cfg config
 	flag.StringVar(&cfg.baseURL, "base-url", "http://127.0.0.1:8080", "PayRail API base URL")
+	flag.DurationVar(&cfg.warmup, "warmup", 0, "optional warm-up duration, excluded from measurements")
 	flag.DurationVar(&cfg.duration, "duration", 15*time.Second, "measurement duration")
 	flag.IntVar(&cfg.concurrency, "concurrency", 8, "number of concurrent payment workers")
 	flag.Int64Var(&cfg.amount, "amount", 49900, "payment amount in currency minor units")
@@ -185,6 +230,9 @@ func parseFlags() config {
 func validateConfig(cfg config) error {
 	if strings.TrimSpace(cfg.baseURL) == "" {
 		return errors.New("base-url is required")
+	}
+	if cfg.warmup < 0 || cfg.warmup > 10*time.Minute {
+		return errors.New("warmup must be between 0 and 10 minutes")
 	}
 	if cfg.duration <= 0 {
 		return errors.New("duration must be positive")
@@ -220,19 +268,18 @@ func (c *client) createPaymentMethod(ctx context.Context, runID string, workerID
 	return response.ID, nil
 }
 
-func (c *client) runWorker(runID string, workerID int, paymentMethodID string, cfg config, ctx context.Context) workerResult {
+func (c *client) runWorker(runID, customerRunID string, workerID int, paymentMethodID string, cfg config, ctx context.Context) workerResult {
 	result := workerResult{}
-	customerID := fmt.Sprintf("loadtest-%s-customer-%d", runID, workerID)
+	customerID := fmt.Sprintf("loadtest-%s-customer-%d", customerRunID, workerID)
 	for sequence := 1; ; sequence++ {
 		if ctx.Err() != nil {
 			return result
 		}
 		started := time.Now()
 		prefix := fmt.Sprintf("loadtest-%s-w%d-%d", runID, workerID, sequence)
-		// The measurement context is used only to decide whether another
-		// workflow may begin. Once started, create + confirm use an independent
-		// deadline so cancellation at the measurement boundary cannot strand
-		// a PaymentIntent between the two API calls.
+		// The phase context only decides whether another workflow may begin.
+		// Each create/confirm pair receives a separate bounded context so a phase
+		// deadline cannot strand a PaymentIntent between its two API calls.
 		workflowCtx, cancelWorkflow := context.WithTimeout(context.Background(), 2*cfg.timeout)
 
 		var intent paymentIntentResponse
@@ -243,8 +290,10 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 			"capture_method":      "automatic",
 			"confirmation_method": "automatic",
 		}
+		createStarted := time.Now()
 		result.requests++
 		if err := c.postJSON(workflowCtx, "/v1/payment_intents", prefix+"-create", createBody, &intent); err != nil {
+			result.createLatencies = append(result.createLatencies, time.Since(createStarted))
 			cancelWorkflow()
 			result.errors++
 			if result.sample == "" {
@@ -252,6 +301,7 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 			}
 			continue
 		}
+		result.createLatencies = append(result.createLatencies, time.Since(createStarted))
 		if intent.ID == "" {
 			cancelWorkflow()
 			result.errors++
@@ -263,9 +313,11 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 
 		var confirmed paymentIntentResponse
 		confirmBody := map[string]string{"payment_method_id": paymentMethodID}
+		confirmStarted := time.Now()
 		result.requests++
 		path := "/v1/payment_intents/" + intent.ID + "/confirm"
 		if err := c.postJSON(workflowCtx, path, prefix+"-confirm", confirmBody, &confirmed); err != nil {
+			result.confirmLatencies = append(result.confirmLatencies, time.Since(confirmStarted))
 			cancelWorkflow()
 			result.errors++
 			if result.sample == "" {
@@ -273,6 +325,7 @@ func (c *client) runWorker(runID string, workerID int, paymentMethodID string, c
 			}
 			continue
 		}
+		result.confirmLatencies = append(result.confirmLatencies, time.Since(confirmStarted))
 		if confirmed.Status != "succeeded" {
 			cancelWorkflow()
 			result.errors++
@@ -319,24 +372,34 @@ func (c *client) postJSON(ctx context.Context, path, idempotencyKey string, body
 	return nil
 }
 
-func buildReport(runID string, cfg config, result workerResult, measurementElapsed, drainElapsed, totalElapsed time.Duration) report {
-	latencies := append([]time.Duration(nil), result.latencies...)
+func buildReport(runID string, cfg config, setupElapsed time.Duration, warmup, measurement phaseResult) report {
+	latencies := append([]time.Duration(nil), measurement.result.latencies...)
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	createLatencies := append([]time.Duration(nil), measurement.result.createLatencies...)
+	sort.Slice(createLatencies, func(i, j int) bool { return createLatencies[i] < createLatencies[j] })
+	confirmLatencies := append([]time.Duration(nil), measurement.result.confirmLatencies...)
+	sort.Slice(confirmLatencies, func(i, j int) bool { return confirmLatencies[i] < confirmLatencies[j] })
 	successful := len(latencies)
-	seconds := measurementElapsed.Seconds()
+	seconds := measurement.measurementElapsed.Seconds()
 	if seconds <= 0 {
 		seconds = 1
 	}
 	out := report{
 		RunID: runID, BaseURL: cfg.baseURL, GoVersion: runtime.Version(), CPUs: runtime.NumCPU(),
-		Concurrency: cfg.concurrency, ConfiguredDuration: cfg.duration.String(),
-		ActualDurationSeconds: seconds, DrainDurationSeconds: drainElapsed.Seconds(),
-		TotalElapsedSeconds: totalElapsed.Seconds(), AmountMinor: cfg.amount,
-		Currency: strings.ToUpper(cfg.currency), SuccessfulPayments: successful,
-		FailedPayments: result.errors, HTTPRequests: result.requests,
+		Concurrency: cfg.concurrency, SetupDurationSeconds: setupElapsed.Seconds(),
+		ConfiguredWarmup: cfg.warmup.String(), WarmupActualDurationSeconds: warmup.measurementElapsed.Seconds(),
+		WarmupDrainDurationSeconds: warmup.drainElapsed.Seconds(),
+		WarmupSuccessfulPayments:   len(warmup.result.latencies), WarmupFailedPayments: warmup.result.errors,
+		ConfiguredDuration: cfg.duration.String(), ActualDurationSeconds: seconds,
+		DrainDurationSeconds:           measurement.drainElapsed.Seconds(),
+		MeasurementTotalElapsedSeconds: measurement.totalElapsed.Seconds(),
+		TotalElapsedSeconds:            (setupElapsed + warmup.totalElapsed + measurement.totalElapsed).Seconds(),
+		AmountMinor:                    cfg.amount, Currency: strings.ToUpper(cfg.currency),
+		SuccessfulPayments: successful, FailedPayments: measurement.result.errors,
+		HTTPRequests:          measurement.result.requests,
 		PaymentsPerSecond:     float64(successful) / seconds,
-		HTTPRequestsPerSecond: float64(result.requests) / seconds,
-		ErrorSample:           result.sample, GeneratedAt: time.Now().UTC(),
+		HTTPRequestsPerSecond: float64(measurement.result.requests) / seconds,
+		ErrorSample:           measurement.result.sample, GeneratedAt: time.Now().UTC(),
 	}
 	if successful > 0 {
 		out.MinMilliseconds = float64(latencies[0]) / float64(time.Millisecond)
@@ -344,6 +407,16 @@ func buildReport(runID string, cfg config, result workerResult, measurementElaps
 		out.P50Milliseconds = percentile(latencies, 0.50)
 		out.P95Milliseconds = percentile(latencies, 0.95)
 		out.P99Milliseconds = percentile(latencies, 0.99)
+	}
+	if len(createLatencies) > 0 {
+		out.CreateP50Milliseconds = percentile(createLatencies, 0.50)
+		out.CreateP95Milliseconds = percentile(createLatencies, 0.95)
+		out.CreateP99Milliseconds = percentile(createLatencies, 0.99)
+	}
+	if len(confirmLatencies) > 0 {
+		out.ConfirmP50Milliseconds = percentile(confirmLatencies, 0.50)
+		out.ConfirmP95Milliseconds = percentile(confirmLatencies, 0.95)
+		out.ConfirmP99Milliseconds = percentile(confirmLatencies, 0.99)
 	}
 	return out
 }
@@ -368,15 +441,20 @@ func printReport(r report) {
 	fmt.Printf("Target:                 %s\n", r.BaseURL)
 	fmt.Printf("Go / CPUs:              %s / %d\n", r.GoVersion, r.CPUs)
 	fmt.Printf("Concurrency:            %d\n", r.Concurrency)
-	fmt.Printf("Duration:               %s (measured %.2fs; drain %.2fs; total %.2fs)\n", r.ConfiguredDuration, r.ActualDurationSeconds, r.DrainDurationSeconds, r.TotalElapsedSeconds)
+	fmt.Printf("Setup duration:         %.2fs\n", r.SetupDurationSeconds)
+	fmt.Printf("Warm-up:                %s (measured %.2fs; drain %.2fs; successful %d; failed %d)\n", r.ConfiguredWarmup, r.WarmupActualDurationSeconds, r.WarmupDrainDurationSeconds, r.WarmupSuccessfulPayments, r.WarmupFailedPayments)
+	fmt.Printf("Measurement:            %s (measured %.2fs; drain %.2fs; phase total %.2fs)\n", r.ConfiguredDuration, r.ActualDurationSeconds, r.DrainDurationSeconds, r.MeasurementTotalElapsedSeconds)
+	fmt.Printf("Overall elapsed:        %.2fs (setup + warm-up + measurement + drains)\n", r.TotalElapsedSeconds)
 	fmt.Printf("Amount:                 %d %s minor units\n", r.AmountMinor, r.Currency)
 	fmt.Printf("Successful payments:    %d\n", r.SuccessfulPayments)
 	fmt.Printf("Failed payments:        %d\n", r.FailedPayments)
 	fmt.Printf("HTTP requests:          %d\n", r.HTTPRequests)
 	fmt.Printf("Payments / second:       %.2f\n", r.PaymentsPerSecond)
 	fmt.Printf("HTTP requests / second:  %.2f\n", r.HTTPRequestsPerSecond)
-	fmt.Printf("Latency P50 / P95 / P99: %.2f / %.2f / %.2f ms\n", r.P50Milliseconds, r.P95Milliseconds, r.P99Milliseconds)
-	fmt.Printf("Latency min / max:      %.2f / %.2f ms\n", r.MinMilliseconds, r.MaxMilliseconds)
+	fmt.Printf("End-to-end P50 / P95 / P99: %.2f / %.2f / %.2f ms\n", r.P50Milliseconds, r.P95Milliseconds, r.P99Milliseconds)
+	fmt.Printf("Create P50 / P95 / P99:     %.2f / %.2f / %.2f ms\n", r.CreateP50Milliseconds, r.CreateP95Milliseconds, r.CreateP99Milliseconds)
+	fmt.Printf("Confirm P50 / P95 / P99:    %.2f / %.2f / %.2f ms\n", r.ConfirmP50Milliseconds, r.ConfirmP95Milliseconds, r.ConfirmP99Milliseconds)
+	fmt.Printf("End-to-end min / max:       %.2f / %.2f ms\n", r.MinMilliseconds, r.MaxMilliseconds)
 	if r.ErrorSample != "" {
 		fmt.Printf("First error:             %s\n", r.ErrorSample)
 	}

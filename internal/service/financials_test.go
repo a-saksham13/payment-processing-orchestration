@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/example/payrail/internal/domain"
 	"github.com/example/payrail/internal/processor"
@@ -113,6 +114,48 @@ func TestPartialRefundReservesAndThenConsumesMerchantFunds(t *testing.T) {
 	}
 	if _, err := financials.CreateRefund(context.Background(), intent.ID, 40000, "requested_by_customer"); err == nil {
 		t.Fatal("expected an over-refund to be rejected")
+	}
+}
+
+func TestRefundFinalizationIsIdempotentForSameProcessorResult(t *testing.T) {
+	repo, _, financials, intent := newCapturedPayment(t)
+	beforeIntent, err := repo.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refund, err := financials.CreateRefund(context.Background(), intent.ID, 10000, "requested_by_customer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refund.Status != domain.RefundSucceeded || refund.ProcessorReference == "" {
+		t.Fatalf("unexpected refund: %#v", refund)
+	}
+
+	before, err := repo.ListLedgerJournalEntries(domain.DemoMerchantID, "INR", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second finalizer represents an API/worker race after the first path
+	// has committed. Its newly generated journal/event must not be appended.
+	if err := repo.CompleteRefund(refund.ID, refund.ProcessorReference, domain.LedgerJournalEntry{}, domain.OutboxEvent{}, refund.UpdatedAt.Add(time.Second)); err != nil {
+		t.Fatalf("same processor result should be an idempotent success: %v", err)
+	}
+	if err := repo.CompleteRefund(refund.ID, "different-processor-reference", domain.LedgerJournalEntry{}, domain.OutboxEvent{}, refund.UpdatedAt.Add(2*time.Second)); err != store.ErrConflict {
+		t.Fatalf("different processor result error=%v, want ErrConflict", err)
+	}
+	after, err := repo.ListLedgerJournalEntries(domain.DemoMerchantID, "INR", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("idempotent completion changed ledger journal count from %d to %d", len(before), len(after))
+	}
+	afterIntent, err := repo.GetPaymentIntent(intent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterIntent.Version != beforeIntent.Version+2 {
+		t.Fatalf("PaymentIntent version=%d, want %d (one reservation and one completion)", afterIntent.Version, beforeIntent.Version+2)
 	}
 }
 

@@ -2,7 +2,7 @@
 
 A payment-processing backend project that models a PaymentIntent-style lifecycle and the reliability concerns around it.
 
-**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, double-entry financial ledger, refunds, settlement and payout simulation, processor-operation reconciliation, controlled failure injection, Prometheus-compatible metrics, optimistic PaymentIntent concurrency, concurrency tests, and an HTTP load-test harness.
+**Current milestone:** Payment lifecycle API, PostgreSQL persistence, durable idempotency, transactional outbox, signed webhook delivery, retry/backoff, dead-lettering, double-entry financial ledger, refunds, settlement and payout simulation, processor-operation reconciliation for payments and refunds, durable worker leases, retry backoff, idempotent refund finalization, controlled failure injection, Prometheus-compatible metrics, optimistic PaymentIntent concurrency, concurrency tests, and an HTTP load-test harness.
 
 ## What is implemented
 
@@ -41,7 +41,10 @@ A payment-processing backend project that models a PaymentIntent-style lifecycle
 - Run reconciliation as a separate background loop alongside webhook fan-out and delivery.
 - Persist a reconciliation eligibility time before each processor call, so active API operations are not immediately picked up by background recovery.
 - Claim eligible PostgreSQL reconciliation candidates with expiring owner leases and `FOR UPDATE SKIP LOCKED`, preventing multiple worker instances from claiming the same operation.
-- Apply persisted exponential retry backoff to unresolved payment reconciliation, starting at 5 seconds and capped at 5 minutes.
+- Apply persisted exponential retry backoff to unresolved payment and refund reconciliation, starting at 5 seconds and capped at 5 minutes.
+- Give refund reservations a 30-second reconciliation grace period so the worker cannot race the API processor call; ambiguous API outcomes become eligible immediately.
+- Claim due pending refunds with PostgreSQL `FOR UPDATE SKIP LOCKED` and two-minute owner/expiry leases.
+- Make refund completion idempotent for the same processor reference, so concurrent API and worker finalizers cannot append a second ledger journal or outbox event.
 - Derive simulated processor object IDs from operation idempotency keys, so the same logical authorization/capture/refund retains its identifiers across PayRail restarts.
 - Preserve capture-persistence stage, SQLSTATE, and constraint diagnostics in server logs while keeping HTTP error responses sanitized.
 - Use a `PaymentIntent.version` compare-and-swap check in repository updates so stale writes from separate service instances are rejected.
@@ -78,7 +81,7 @@ This default command uses in-memory storage. Data is lost when the process exits
 
 ### Run with PostgreSQL
 
-The included Compose file starts PostgreSQL and builds PayRail with PostgreSQL support enabled. Migrations run automatically on application startup.
+The included Compose file starts PostgreSQL and builds PayRail with PostgreSQL support enabled. Migrations run automatically on application startup, including refund reconciliation eligibility, leases and retry metadata. PostgreSQL initialization uses a 10-second connection-ping budget followed by a separate 60-second schema-migration budget; the application startup context allows both stages to complete.
 
 ```bash
 docker compose up --build
@@ -114,7 +117,7 @@ curl http://localhost:8080/healthz
 
 ## One-command manual end-to-end test (Windows)
 
-The repository includes `scripts/Invoke-PayRailE2E.ps1`. It automates the local checks that would otherwise require many manual API calls: PostgreSQL startup and migrations, API idempotency, payment lifecycle variants, capture/refund/ledger/settlement/payout, signed webhooks, retry/dead-letter/replay, processor response-loss reconciliation, PostgreSQL persistence across an API restart, ledger SQL invariants, metrics capture, and a small HTTP load-test sweep.
+The repository includes `scripts/Invoke-PayRailE2E.ps1`. It automates the local checks that would otherwise require many manual API calls: PostgreSQL startup and migrations, API idempotency, payment lifecycle variants, capture/refund/ledger/settlement/payout, signed webhooks, retry/dead-letter/replay, processor response-loss reconciliation, PostgreSQL persistence across an API restart, ledger SQL invariants, metrics capture, and a warm-up plus repeated HTTP benchmark sweep.
 
 ### Requirements
 
@@ -139,7 +142,7 @@ Or, from PowerShell 7:
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\Invoke-PayRailE2E.ps1
 ```
 
-The script builds the PostgreSQL-enabled API, receiver, and load-test tool; starts only the Compose `postgres` service; creates two uniquely named databases (one for the E2E run and one for the PostgreSQL integration test); runs Go checks; starts PayRail and local webhook receivers; runs the end-to-end scenarios; captures application/receiver logs, HTTP request/response transcript, Prometheus metrics, database inspections, and benchmark JSON; then creates one results ZIP. Scalar PostgreSQL assertions are parsed from tuples-only output, and an unsuccessful race build captures the Go/C toolchain plus a verbose `-x` diagnostic rerun.
+The script builds the PostgreSQL-enabled API, receiver, and load-test tool; starts only the Compose `postgres` service; creates two uniquely named databases (one for the E2E run and one for the PostgreSQL integration test); runs Go checks; starts PayRail and local webhook receivers; runs the end-to-end scenarios; captures application/receiver logs, HTTP request/response transcript, Prometheus metrics, database inspections, and repeated benchmark JSON/median summaries; then creates one results ZIP. PostgreSQL ping and migration work have separate deadlines, and PayRail startup has a matching outer deadline. Scalar PostgreSQL assertions are parsed from tuples-only output, and an unsuccessful race build captures the Go/C toolchain plus a verbose `-x` diagnostic rerun.
 
 ### Output to upload
 
@@ -157,8 +160,8 @@ test-results\PayRail-E2E-Results-20261209-123456-789.zip
 # Faster run: skip the Go test suite and the benchmark sweep
 .\scripts\Invoke-PayRailE2E.ps1 -SkipUnitTests -SkipBenchmarks
 
-# Run a 10-second benchmark at 1, 5, 10 and 25 workers
-.\scripts\Invoke-PayRailE2E.ps1 -BenchmarkDurationSeconds 10 -BenchmarkConcurrency 1,5,10,25
+# Run three 30-second measurements per concurrency, each after a 5-second warm-up
+.\scripts\Invoke-PayRailE2E.ps1 -BenchmarkWarmupSeconds 5 -BenchmarkDurationSeconds 30 -BenchmarkRepetitions 3 -BenchmarkConcurrency 1,5,10,25
 
 # Remove only the two uniquely named test databases at the end
 .\scripts\Invoke-PayRailE2E.ps1 -DropTestDatabases
@@ -217,9 +220,9 @@ In PostgreSQL mode, the key, request fingerprint, in-progress marker, and cached
 
 ## Reliability, reconciliation, metrics, and failure injection
 
-PayRail runs a reconciliation loop alongside the webhook worker. It claims bounded sets of eligible `processing` PaymentIntents and scans `pending` refunds. Each processing PaymentIntent stores `reconcile_after`: a request first commits its pre-processor operation record with a 30-second grace period, keeping the worker away from a normally active API request. If the processor call returns an ambiguous result, the request has finished, so the record becomes immediately eligible for lookup. If reconciliation remains unresolved or encounters an error, the claim is released and eligibility is moved using persisted exponential backoff from 5 seconds up to a 5-minute cap. `reconciliation_failures` tracks this worker metadata without incrementing the PaymentIntent business version.
+PayRail runs a reconciliation loop alongside the webhook worker. It claims bounded sets of eligible `processing` PaymentIntents and due `pending` refunds. Both operation types have a persisted `reconcile_after` eligibility timestamp and a two-minute worker lease. A refund reservation is committed with a 30-second grace period before the API calls the processor, keeping the worker away from an ordinarily active request. If that processor call returns an ambiguous result, the API marks the reservation immediately eligible because the API processor call has finished. If reconciliation remains unresolved or encounters an error, the worker releases its claim and persists exponential backoff from 5 seconds up to a 5-minute cap. `reconciliation_failures` is worker metadata and does not change the payment/refund financial state.
 
-Eligible PostgreSQL PaymentIntents are claimed atomically with `FOR UPDATE SKIP LOCKED` and an owner/expiry lease. The claim and payment state are separate: `reconcile_after` determines when work may begin, while the lease determines which worker owns it. Claims are released after a pass; a crashed worker's lease expires and allows recovery. The in-memory repository mirrors this behaviour under its mutex for tests.
+Eligible PostgreSQL PaymentIntents and pending refunds are claimed atomically with `FOR UPDATE SKIP LOCKED` and an owner/expiry lease. Eligibility and ownership are separate: `reconcile_after` determines when work may begin, while the lease determines which worker owns it. Claims are released after a pass; a crashed worker's lease expires and allows recovery. The in-memory repository mirrors this behaviour under its mutex for tests. A refund finalizer also treats a second completion with the same processor reference as an idempotent no-op; a different processor reference remains a conflict. This guards the ledger and outbox transaction even if an API request and a worker overlap after the grace period.
 
 For each eligible candidate the worker queries the processor adapter using the same stable operation key used when the operation was first submitted:
 
@@ -248,7 +251,7 @@ Configuration:
 - `RECONCILIATION_BATCH_SIZE` (default `100`)
 - `PAYRAIL_ENABLE_FAULT_INJECTION` (default `false`, loopback-only)
 
-The simulator's operation lookup cache is process-local, but deterministic provider-side object IDs are derived from each operation's idempotency key so they do not collide with persisted records after a PayRail restart. A real PSP must provide its own durable idempotency and lookup guarantees. Production alerting and lease-renewal for unusually long reconciliation handlers remain future work. PaymentIntent writes use an optimistic `version` compare-and-swap check, introduced by migration `006_payment_intent_versions.sql`. Migration `007_reconciliation_claims.sql` adds the persisted eligibility timestamp and worker lease columns/indexes; migration `008_reconciliation_failure_backoff.sql` persists bounded reconciliation failure counts. A `processing` PaymentIntent and `pending_capture_amount` record the operation before the processor call; migration `005_pending_capture_recovery.sql` stores the exact amount needed to replay an uncertain partial capture.
+The simulator's operation lookup cache is process-local, but deterministic provider-side object IDs are derived from each operation's idempotency key so they do not collide with persisted records after a PayRail restart. A real PSP must provide its own durable idempotency and lookup guarantees. Production alerting and lease-renewal for unusually long reconciliation handlers remain future work. PaymentIntent writes use an optimistic `version` compare-and-swap check, introduced by migration `006_payment_intent_versions.sql`. Migration `007_reconciliation_claims.sql` adds payment eligibility and worker lease fields/indexes; migration `008_reconciliation_failure_backoff.sql` persists payment reconciliation failure counts; migration `009_refund_reconciliation_claims.sql` adds the corresponding refund eligibility, lease and retry metadata/indexes. A `processing` PaymentIntent and `pending_capture_amount` record the operation before the processor call; migration `005_pending_capture_recovery.sql` stores the exact amount needed to replay an uncertain partial capture.
 
 ## Transactional outbox
 
@@ -500,7 +503,7 @@ All POST endpoints require `Content-Type: application/json`. Empty-action reques
 
 ## Latest reliability changes
 
-See [`docs/implementation-12-changes.md`](docs/implementation-12-changes.md) for the PostgreSQL reconciliation timestamp fix and isolated cgo/race-toolchain diagnostics.
+See [`docs/implementation-12-changes.md`](docs/implementation-12-changes.md) for PostgreSQL retry timestamp typing and race-toolchain diagnostics, and [`docs/implementation-13-changes.md`](docs/implementation-13-changes.md) for refund reconciliation claims, backoff and idempotent finalization.
 
 ## Project structure
 
@@ -539,7 +542,7 @@ payrail/
 - PostgreSQL transactions make local PaymentIntent/PaymentAttempt/outbox writes atomic. PaymentIntent mutations use optimistic concurrency: updates match the previously read `version` and increment it, so stale writers receive a conflict across separate PayRail instances.
 - PostgreSQL idempotency reservations are shared across instances, but the payment operation and cached HTTP response are not yet one atomic unit. A crash in that gap leaves a durable in-progress key that blocks duplicate execution until operational recovery.
 - Outbox fan-out and webhook deliveries are separate stages. Both use leases; delivery retries are at-least-once and consumers must deduplicate event IDs.
-- Reconciliation workers claim eligible PostgreSQL PaymentIntents using `FOR UPDATE SKIP LOCKED` and two-minute owner/expiry leases. The persisted `reconcile_after` timestamp prevents fresh API operations from being immediately reconciled; unresolved/failed work is rescheduled with exponential backoff (5 seconds to 5 minutes). Claims are not renewed for unusually long handlers.
+- Reconciliation workers claim eligible PostgreSQL PaymentIntents and pending refunds using `FOR UPDATE SKIP LOCKED` and two-minute owner/expiry leases. The persisted `reconcile_after` timestamp prevents fresh API operations from being immediately reconciled; unresolved/failed work is rescheduled with exponential backoff (5 seconds to 5 minutes). Refund completion is idempotent for the same processor reference. Claims are not renewed for unusually long handlers.
 
 ## Development commands
 
@@ -556,7 +559,7 @@ go build ./cmd/loadtest
 The separate `cmd/loadtest` client exercises PaymentIntent creation and confirmation over HTTP. Start PayRail in one terminal, then run:
 
 ```bash
-go run ./cmd/loadtest -duration 30s -concurrency 10 -json benchmark-results.json
+go run ./cmd/loadtest -warmup 5s -duration 30s -concurrency 10 -json benchmark-results.json
 ```
 
 See [`docs/benchmarking.md`](docs/benchmarking.md) for concurrency sweeps, the exploratory local results, and the PostgreSQL integration-test command. The load test measures the local simulator, not a real processor or production capacity.

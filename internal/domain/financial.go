@@ -56,6 +56,13 @@ type Refund struct {
 	AvailableReserved  int64        `json:"-"`
 	CreatedAt          time.Time    `json:"created_at"`
 	UpdatedAt          time.Time    `json:"updated_at"`
+	// Reconciliation fields are durable worker metadata. They are deliberately
+	// omitted from the public refund representation and do not affect the
+	// refund's financial state or ledger version.
+	ReconcileAfter            time.Time `json:"-"`
+	ReconciliationFailures    int       `json:"-"`
+	ReconciliationLockedBy    string    `json:"-"`
+	ReconciliationLockedUntil time.Time `json:"-"`
 }
 
 type LedgerLine struct {

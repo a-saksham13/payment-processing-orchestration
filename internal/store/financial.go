@@ -16,7 +16,12 @@ type FinancialRepository interface {
 	CompleteRefund(refundID, processorReference string, journal domain.LedgerJournalEntry, event domain.OutboxEvent, now time.Time) error
 	GetRefund(id string) (domain.Refund, error)
 	ListRefunds(paymentIntentID string, limit int) ([]domain.Refund, error)
+	// ListPendingRefunds is diagnostic-only; workers must use ClaimPendingRefunds.
 	ListPendingRefunds(limit int) ([]domain.Refund, error)
+	ClaimPendingRefunds(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.Refund, error)
+	ReleasePendingRefundClaim(refundID, workerID string) error
+	DeferPendingRefundReconciliation(refundID, workerID string, now time.Time) error
+	MarkRefundReconciliationEligible(refundID string, now time.Time) error
 	GetCaptureByPaymentIntent(paymentIntentID string) (domain.Capture, error)
 	GetBalance(merchantID, currency string) (domain.Balance, error)
 	ListLedgerJournalEntries(merchantID, currency string, limit int) ([]domain.LedgerJournalEntry, error)

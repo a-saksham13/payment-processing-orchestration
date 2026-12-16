@@ -20,7 +20,7 @@ func TestPostgresPaymentIntentOptimisticConcurrency(t *testing.T) {
 	if databaseURL == "" {
 		t.Skip("set PAYRAIL_TEST_DATABASE_URL to run PostgreSQL integration tests")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
 	repoA, err := OpenPostgresRepository(ctx, databaseURL)
@@ -128,7 +128,7 @@ func TestPostgresReconciliationClaimsAreExclusive(t *testing.T) {
 	if databaseURL == "" {
 		t.Skip("set PAYRAIL_TEST_DATABASE_URL to run PostgreSQL integration tests")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	repoA, err := OpenPostgresRepository(ctx, databaseURL)
 	if err != nil {

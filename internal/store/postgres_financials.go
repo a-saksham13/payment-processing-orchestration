@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/example/payrail/internal/domain"
@@ -108,6 +109,92 @@ func (r *PostgresRepository) ListPendingRefunds(limit int) ([]domain.Refund, err
 		result = append(result, refund)
 	}
 	return result, rows.Err()
+}
+
+// ClaimPendingRefunds atomically leases due refund reservations. Row-level
+// locking with SKIP LOCKED ensures that multiple PayRail instances cannot
+// process the same pending refund concurrently. Expired leases are reclaimable.
+func (r *PostgresRepository) ClaimPendingRefunds(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.Refund, error) {
+	if strings.TrimSpace(workerID) == "" || lease <= 0 {
+		return nil, ErrConflict
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	now = now.UTC()
+	rows, err := r.db.Query(`WITH claimable AS (
+		SELECT id AS claim_id FROM refunds
+		WHERE status=$1 AND reconcile_after <= $2
+		  AND (reconciliation_locked_until IS NULL OR reconciliation_locked_until <= $2)
+		ORDER BY reconcile_after ASC, created_at ASC, id ASC
+		FOR UPDATE SKIP LOCKED
+		LIMIT $3
+	)
+	UPDATE refunds AS refund
+	SET reconciliation_locked_by=$4, reconciliation_locked_until=$5
+	FROM claimable
+	WHERE refund.id=claimable.claim_id
+	RETURNING `+refundColumns,
+		string(domain.RefundPending), now, limit, workerID, now.Add(lease))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]domain.Refund, 0)
+	for rows.Next() {
+		refund, scanErr := scanRefund(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		result = append(result, refund)
+	}
+	return result, rows.Err()
+}
+
+// ReleasePendingRefundClaim releases only a lease still owned by workerID.
+func (r *PostgresRepository) ReleasePendingRefundClaim(refundID, workerID string) error {
+	_, err := r.db.Exec(`UPDATE refunds
+		SET reconciliation_locked_by=NULL, reconciliation_locked_until=NULL
+		WHERE id=$1 AND reconciliation_locked_by=$2`, refundID, workerID)
+	return err
+}
+
+// DeferPendingRefundReconciliation persists bounded exponential backoff and
+// releases the worker lease in one statement. As with payment reconciliation,
+// worker metadata is kept separate from the refund's financial state.
+func (r *PostgresRepository) DeferPendingRefundReconciliation(refundID, workerID string, now time.Time) error {
+	result, err := r.db.Exec(`UPDATE refunds
+		SET reconcile_after=CASE
+			WHEN status=$4 THEN $3::timestamptz + make_interval(secs => LEAST(
+				300.0::double precision,
+				5.0::double precision * power(2.0::double precision, LEAST(reconciliation_failures, 6)::double precision)
+			))
+			ELSE reconcile_after
+		END,
+		reconciliation_failures=CASE WHEN status=$4 THEN reconciliation_failures+1 ELSE 0 END,
+		reconciliation_locked_by=NULL, reconciliation_locked_until=NULL
+		WHERE id=$1 AND reconciliation_locked_by=$2`,
+		refundID, workerID, now.UTC(), string(domain.RefundPending))
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrConflict
+	}
+	return nil
+}
+
+// MarkRefundReconciliationEligible shortens the initial grace period only
+// after the API's processor call has returned an ambiguous outcome.
+func (r *PostgresRepository) MarkRefundReconciliationEligible(refundID string, now time.Time) error {
+	_, err := r.db.Exec(`UPDATE refunds
+		SET reconcile_after=LEAST(reconcile_after, $2::timestamptz)
+		WHERE id=$1 AND status=$3`, refundID, now.UTC(), string(domain.RefundPending))
+	return err
 }
 
 func (r *PostgresRepository) GetCaptureByPaymentIntent(paymentIntentID string) (domain.Capture, error) {
@@ -242,6 +329,9 @@ func insertLedgerJournal(tx *sql.Tx, journal domain.LedgerJournalEntry) error {
 }
 
 func (r *PostgresRepository) ReserveRefund(refund domain.Refund, journal domain.LedgerJournalEntry, event domain.OutboxEvent) error {
+	if refund.ReconcileAfter.IsZero() {
+		refund.ReconcileAfter = refund.CreatedAt.Add(defaultRefundReconciliationGracePeriod)
+	}
 	if err := validateRefundReservationJournal(refund, journal); err != nil {
 		return err
 	}
@@ -297,11 +387,13 @@ func (r *PostgresRepository) ReserveRefund(refund domain.Refund, journal domain.
 	if _, err := tx.Exec(`INSERT INTO refunds (
 		id, payment_intent_id, capture_id, merchant_id, amount, currency, status,
 		reason, processor_reference, failure_code, pending_reserved, available_reserved,
-		created_at, updated_at
-	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,NULL,$9,$10,$11,$12)`,
+		created_at, updated_at, reconcile_after, reconciliation_failures,
+		reconciliation_locked_by, reconciliation_locked_until
+	) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL,NULL,$9,$10,$11,$12,$13,0,NULL,NULL)`,
 		refund.ID, refund.PaymentIntentID, refund.CaptureID, refund.MerchantID,
 		refund.Amount, refund.Currency, string(refund.Status), nullableString(refund.Reason),
-		refund.PendingReserved, refund.AvailableReserved, refund.CreatedAt, refund.UpdatedAt); err != nil {
+		refund.PendingReserved, refund.AvailableReserved, refund.CreatedAt, refund.UpdatedAt,
+		refund.ReconcileAfter); err != nil {
 		_ = tx.Rollback()
 		return mapSQLError(err)
 	}
@@ -325,6 +417,17 @@ func (r *PostgresRepository) CompleteRefund(refundID, processorReference string,
 	if err != nil {
 		_ = tx.Rollback()
 		return mapSQLError(err)
+	}
+	if refund.Status == domain.RefundSucceeded {
+		// Two paths may observe the same processor result. If the first path
+		// already finalized this exact processor operation, the second is an
+		// idempotent replay and must not append another journal or event.
+		if refund.ProcessorReference == processorReference {
+			_ = tx.Rollback()
+			return nil
+		}
+		_ = tx.Rollback()
+		return ErrConflict
 	}
 	if refund.Status != domain.RefundPending {
 		_ = tx.Rollback()
@@ -360,7 +463,8 @@ func (r *PostgresRepository) CompleteRefund(refundID, processorReference string,
 		_ = tx.Rollback()
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE refunds SET status=$2, processor_reference=$3, updated_at=$4 WHERE id=$1`,
+	if _, err := tx.Exec(`UPDATE refunds SET status=$2, processor_reference=$3, updated_at=$4,
+		reconciliation_failures=0, reconciliation_locked_by=NULL, reconciliation_locked_until=NULL WHERE id=$1`,
 		refund.ID, string(domain.RefundSucceeded), nullableString(processorReference), now); err != nil {
 		_ = tx.Rollback()
 		return err
@@ -378,7 +482,9 @@ func (r *PostgresRepository) CompleteRefund(refundID, processorReference string,
 
 const refundColumns = `id, payment_intent_id, capture_id, merchant_id, amount, currency,
 	status, COALESCE(reason,''), COALESCE(processor_reference,''), COALESCE(failure_code,''),
-	pending_reserved, available_reserved, created_at, updated_at`
+	pending_reserved, available_reserved, created_at, updated_at, reconcile_after,
+	reconciliation_failures, COALESCE(reconciliation_locked_by,''),
+	COALESCE(reconciliation_locked_until, 'epoch'::timestamptz)`
 
 func scanRefund(row rowScanner) (domain.Refund, error) {
 	var refund domain.Refund
@@ -386,7 +492,9 @@ func scanRefund(row rowScanner) (domain.Refund, error) {
 	err := row.Scan(&refund.ID, &refund.PaymentIntentID, &refund.CaptureID, &refund.MerchantID,
 		&refund.Amount, &refund.Currency, &status, &refund.Reason, &refund.ProcessorReference,
 		&refund.FailureCode, &refund.PendingReserved, &refund.AvailableReserved,
-		&refund.CreatedAt, &refund.UpdatedAt)
+		&refund.CreatedAt, &refund.UpdatedAt, &refund.ReconcileAfter,
+		&refund.ReconciliationFailures, &refund.ReconciliationLockedBy,
+		&refund.ReconciliationLockedUntil)
 	refund.Status = domain.RefundStatus(status)
 	return refund, err
 }

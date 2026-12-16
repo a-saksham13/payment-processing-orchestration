@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,6 +10,54 @@ import (
 	"github.com/example/payrail/internal/processor"
 	"github.com/example/payrail/internal/store"
 )
+
+type blockingRefundProcessor struct {
+	processor.PaymentProcessor
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingRefundProcessor) Refund(ctx context.Context, req processor.RefundRequest) (processor.RefundResult, error) {
+	close(p.started)
+	select {
+	case <-ctx.Done():
+		return processor.RefundResult{}, ctx.Err()
+	case <-p.release:
+		return p.PaymentProcessor.Refund(ctx, req)
+	}
+}
+
+type racingRefundProcessor struct {
+	processor.PaymentProcessor
+	refundReady   chan processor.RefundResult
+	releaseAPI    chan struct{}
+	lookupStarted chan struct{}
+	releaseLookup chan struct{}
+}
+
+func (p *racingRefundProcessor) Refund(ctx context.Context, req processor.RefundRequest) (processor.RefundResult, error) {
+	result, err := p.PaymentProcessor.Refund(ctx, req)
+	if err != nil {
+		return processor.RefundResult{}, err
+	}
+	p.refundReady <- result
+	select {
+	case <-ctx.Done():
+		return processor.RefundResult{}, ctx.Err()
+	case <-p.releaseAPI:
+		return result, nil
+	}
+}
+
+func (p *racingRefundProcessor) LookupRefund(ctx context.Context, idempotencyKey string) (processor.RefundLookup, error) {
+	close(p.lookupStarted)
+	select {
+	case <-ctx.Done():
+		return processor.RefundLookup{}, ctx.Err()
+	case <-p.releaseLookup:
+		return processor.RefundLookup{}, errors.New("injected temporary lookup error")
+	}
+}
 
 func TestReconcileAmbiguousAuthorizationToCapturedPayment(t *testing.T) {
 	repo := store.NewMemoryRepository()
@@ -155,6 +204,188 @@ func TestReconcileRefundResponseLostAfterProcessorSuccess(t *testing.T) {
 	}
 	if balance.RefundsPending != 0 {
 		t.Fatalf("refund payable balance=%d, want 0", balance.RefundsPending)
+	}
+}
+
+func TestRefundAPICompletionWinsConcurrentWorkerLookupWithoutLoggingFailure(t *testing.T) {
+	repo := store.NewMemoryRepository()
+	baseProcessor := processor.NewSimulatedProcessor()
+	payments := NewPaymentService(repo, baseProcessor)
+	racingProcessor := &racingRefundProcessor{
+		PaymentProcessor: baseProcessor,
+		refundReady:      make(chan processor.RefundResult, 1),
+		releaseAPI:       make(chan struct{}),
+		lookupStarted:    make(chan struct{}),
+		releaseLookup:    make(chan struct{}),
+	}
+	financial := NewFinancialService(repo, racingProcessor)
+	reconciler := NewReconciliationService(repo, payments, financial)
+
+	intent, method := createIntentAndMethod(t, payments, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+	if _, err := payments.Confirm(context.Background(), intent.ID, method.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	apiResult := make(chan struct {
+		refund domain.Refund
+		err    error
+	}, 1)
+	go func() {
+		refund, err := financial.CreateRefund(context.Background(), intent.ID, 10000, "requested_by_customer")
+		apiResult <- struct {
+			refund domain.Refund
+			err    error
+		}{refund: refund, err: err}
+	}()
+
+	var processorResult processor.RefundResult
+	select {
+	case processorResult = <-racingProcessor.refundReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("processor did not store the refund result")
+	}
+	pendingRefunds, err := repo.ListPendingRefunds(10)
+	if err != nil || len(pendingRefunds) != 1 {
+		t.Fatalf("pending refunds=%#v, error=%v", pendingRefunds, err)
+	}
+	refund := pendingRefunds[0]
+	if err := repo.MarkRefundReconciliationEligible(refund.ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	workerResult := make(chan struct {
+		stats ReconciliationStats
+		err   error
+	}, 1)
+	go func() {
+		stats, err := reconciler.ReconcileOnce(context.Background(), 10)
+		workerResult <- struct {
+			stats ReconciliationStats
+			err   error
+		}{stats: stats, err: err}
+	}()
+	select {
+	case <-racingProcessor.lookupStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reconciliation worker did not begin processor lookup")
+	}
+
+	// Model the API receiving the already-stored processor result and committing
+	// its local finalization while the worker's lookup is still in flight.
+	if err := financial.completeRefund(refund, processorResult); err != nil {
+		t.Fatalf("API-side finalization: %v", err)
+	}
+	close(racingProcessor.releaseLookup)
+	select {
+	case worker := <-workerResult:
+		if worker.err != nil {
+			t.Fatalf("worker reported an error after the API completed the refund: %v", worker.err)
+		}
+		if worker.stats.RefundsResolved != 1 || worker.stats.RefundsFailed != 0 {
+			t.Fatalf("unexpected worker stats after concurrent completion: %#v", worker.stats)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reconciliation worker did not finish")
+	}
+
+	close(racingProcessor.releaseAPI)
+	select {
+	case api := <-apiResult:
+		if api.err != nil {
+			t.Fatal(api.err)
+		}
+		if api.refund.Status != domain.RefundSucceeded {
+			t.Fatalf("API refund status=%s, want succeeded", api.refund.Status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("API refund operation did not finish")
+	}
+
+	journals, err := repo.ListLedgerJournalEntries(domain.DemoMerchantID, "INR", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completionCount := 0
+	for _, journal := range journals {
+		if journal.ReferenceType == "refund_succeeded" && journal.ReferenceID == refund.ID {
+			completionCount++
+		}
+	}
+	if completionCount != 1 {
+		t.Fatalf("refund completion journals=%d, want exactly one", completionCount)
+	}
+}
+
+func TestRefundReservationIsNotClaimedWhileAPIProcessorCallIsActive(t *testing.T) {
+	repo := store.NewMemoryRepository()
+	baseProcessor := processor.NewSimulatedProcessor()
+	payments := NewPaymentService(repo, baseProcessor)
+	blockingProcessor := &blockingRefundProcessor{
+		PaymentProcessor: baseProcessor,
+		started:          make(chan struct{}),
+		release:          make(chan struct{}),
+	}
+	financial := NewFinancialService(repo, blockingProcessor)
+	reconciler := NewReconciliationService(repo, payments, financial)
+
+	intent, method := createIntentAndMethod(t, payments, domain.CaptureAutomatic, domain.ConfirmationAutomatic, domain.ScenarioSuccess)
+	if _, err := payments.Confirm(context.Background(), intent.ID, method.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	result := make(chan struct {
+		refund domain.Refund
+		err    error
+	}, 1)
+	go func() {
+		refund, err := financial.CreateRefund(context.Background(), intent.ID, 10000, "requested_by_customer")
+		result <- struct {
+			refund domain.Refund
+			err    error
+		}{refund: refund, err: err}
+	}()
+
+	select {
+	case <-blockingProcessor.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refund processor call did not start")
+	}
+
+	// The reservation is already durable at this point, but the API still owns
+	// the active processor call. A background worker must not claim it.
+	stats, err := reconciler.ReconcileOnce(context.Background(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RefundsChecked != 0 {
+		t.Fatalf("worker checked %d refunds while the API processor call was active", stats.RefundsChecked)
+	}
+
+	close(blockingProcessor.release)
+	select {
+	case completed := <-result:
+		if completed.err != nil {
+			t.Fatal(completed.err)
+		}
+		if completed.refund.Status != domain.RefundSucceeded {
+			t.Fatalf("refund status=%s, want succeeded", completed.refund.Status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("refund API operation did not finish after releasing the processor")
+	}
+
+	journals, err := repo.ListLedgerJournalEntries(domain.DemoMerchantID, "INR", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completionCount := 0
+	for _, journal := range journals {
+		if journal.ReferenceType == "refund_succeeded" {
+			completionCount++
+		}
+	}
+	if completionCount != 1 {
+		t.Fatalf("refund completion journals=%d, want exactly one", completionCount)
 	}
 }
 

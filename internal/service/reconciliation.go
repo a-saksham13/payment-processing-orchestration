@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/example/payrail/internal/domain"
 	"github.com/example/payrail/internal/store"
 )
 
@@ -87,28 +88,49 @@ func (s *ReconciliationService) ReconcileOnce(ctx context.Context, limit int) (R
 		}
 	}
 
-	refunds, err := s.repo.ListPendingRefunds(limit)
+	refundWorkerID := workerID + "_refunds"
+	refunds, err := s.repo.ClaimPendingRefunds(refundWorkerID, limit, reconciliationLeaseDuration, time.Now().UTC())
 	if err != nil {
 		if firstErr == nil {
-			firstErr = fmt.Errorf("list pending refunds: %w", err)
+			firstErr = fmt.Errorf("claim pending refunds: %w", err)
 		}
 		return stats, firstErr
 	}
-	for _, refund := range refunds {
+	for index, refund := range refunds {
 		if err := ctx.Err(); err != nil {
+			for _, remaining := range refunds[index:] {
+				_ = s.repo.ReleasePendingRefundClaim(remaining.ID, refundWorkerID)
+			}
 			return stats, err
 		}
 		stats.RefundsChecked++
 		resolved, reconcileErr := s.financial.ReconcilePendingRefund(ctx, refund.ID)
 		if reconcileErr != nil {
+			deferErr := s.repo.DeferPendingRefundReconciliation(refund.ID, refundWorkerID, time.Now().UTC())
+			// The API may have completed the same refund while this worker was
+			// looking it up. Check the durable state whether or not deferral itself
+			// succeeded: a completed refund is a resolved race, not a worker error.
+			latest, getErr := s.repo.GetRefund(refund.ID)
+			if getErr == nil && latest.Status == domain.RefundSucceeded {
+				stats.RefundsResolved++
+				continue
+			}
 			stats.RefundsFailed++
-			if firstErr == nil {
+			if deferErr != nil {
+				_ = s.repo.ReleasePendingRefundClaim(refund.ID, refundWorkerID)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("defer reconciliation for refund %s after %v: %w", refund.ID, reconcileErr, deferErr)
+				}
+			} else if firstErr == nil {
 				firstErr = fmt.Errorf("reconcile refund %s: %w", refund.ID, reconcileErr)
 			}
 			continue
 		}
 		if resolved {
 			stats.RefundsResolved++
+		}
+		if releaseErr := s.repo.ReleasePendingRefundClaim(refund.ID, refundWorkerID); releaseErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("release reconciliation claim for refund %s: %w", refund.ID, releaseErr)
 		}
 	}
 	return stats, firstErr

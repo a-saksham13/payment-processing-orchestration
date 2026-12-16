@@ -8,6 +8,8 @@ import (
 	"github.com/example/payrail/internal/domain"
 )
 
+const defaultRefundReconciliationGracePeriod = 30 * time.Second
+
 func (r *MemoryRepository) SaveCapturedPaymentState(intent domain.PaymentIntent, attempt *domain.PaymentAttempt, event domain.OutboxEvent, capture domain.Capture, journal domain.LedgerJournalEntry) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -73,6 +75,9 @@ func (r *MemoryRepository) ReserveRefund(refund domain.Refund, journal domain.Le
 	if refund.ID == "" || refund.Status != domain.RefundPending || refund.Amount <= 0 || refund.Currency != intent.Currency || refund.MerchantID != intent.MerchantID {
 		return ErrConflict
 	}
+	if refund.ReconcileAfter.IsZero() {
+		refund.ReconcileAfter = refund.CreatedAt.Add(defaultRefundReconciliationGracePeriod)
+	}
 	if intent.Status != domain.StatusSucceeded || intent.AmountReceived <= 0 {
 		return ErrConflict
 	}
@@ -119,6 +124,14 @@ func (r *MemoryRepository) CompleteRefund(refundID, processorReference string, j
 	if !ok {
 		return ErrNotFound
 	}
+	if refund.Status == domain.RefundSucceeded {
+		// A second API/worker finalizer for the same processor operation is a
+		// successful replay. Do not attempt to append a second journal.
+		if refund.ProcessorReference == processorReference {
+			return nil
+		}
+		return ErrConflict
+	}
 	if refund.Status != domain.RefundPending {
 		return ErrConflict
 	}
@@ -141,9 +154,13 @@ func (r *MemoryRepository) CompleteRefund(refundID, processorReference string, j
 	intent.AmountRefundPending -= refund.Amount
 	intent.AmountRefunded += refund.Amount
 	intent.UpdatedAt = now
+	intent.Version++
 	refund.Status = domain.RefundSucceeded
 	refund.ProcessorReference = processorReference
 	refund.UpdatedAt = now
+	refund.ReconciliationFailures = 0
+	refund.ReconciliationLockedBy = ""
+	refund.ReconciliationLockedUntil = time.Time{}
 	if err := r.appendJournalLocked(journal); err != nil {
 		return err
 	}
@@ -180,8 +197,9 @@ func (r *MemoryRepository) ListRefunds(paymentIntentID string, limit int) ([]dom
 	return result, nil
 }
 
-// ListPendingRefunds returns a bounded set of refunds whose processor outcome
-// is not yet known. They remain reserved until reconciliation resolves them.
+// ListPendingRefunds is a bounded diagnostic listing of all pending refund
+// reservations. Reconciliation workers must use ClaimPendingRefunds instead,
+// so eligibility and exclusive lease ownership are enforced.
 func (r *MemoryRepository) ListPendingRefunds(limit int) ([]domain.Refund, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -204,6 +222,120 @@ func (r *MemoryRepository) ListPendingRefunds(limit int) ([]domain.Refund, error
 		result = result[:limit]
 	}
 	return result, nil
+}
+
+// ClaimPendingRefunds atomically leases only due pending refunds. The memory
+// repository's mutex provides the same exclusive ownership semantics as the
+// PostgreSQL implementation's FOR UPDATE SKIP LOCKED claim.
+func (r *MemoryRepository) ClaimPendingRefunds(workerID string, limit int, lease time.Duration, now time.Time) ([]domain.Refund, error) {
+	if strings.TrimSpace(workerID) == "" || lease <= 0 {
+		return nil, ErrConflict
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	now = now.UTC()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	candidates := make([]domain.Refund, 0)
+	for _, refund := range r.refunds {
+		if refund.Status != domain.RefundPending {
+			continue
+		}
+		if !refund.ReconcileAfter.IsZero() && refund.ReconcileAfter.After(now) {
+			continue
+		}
+		if refund.ReconciliationLockedBy != "" && refund.ReconciliationLockedUntil.After(now) {
+			continue
+		}
+		candidates = append(candidates, refund)
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		left, right := candidates[i], candidates[j]
+		if !left.ReconcileAfter.Equal(right.ReconcileAfter) {
+			if left.ReconcileAfter.IsZero() {
+				return true
+			}
+			if right.ReconcileAfter.IsZero() {
+				return false
+			}
+			return left.ReconcileAfter.Before(right.ReconcileAfter)
+		}
+		if left.CreatedAt.Equal(right.CreatedAt) {
+			return left.ID < right.ID
+		}
+		return left.CreatedAt.Before(right.CreatedAt)
+	})
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+	}
+
+	claimed := make([]domain.Refund, 0, len(candidates))
+	for _, refund := range candidates {
+		refund.ReconciliationLockedBy = workerID
+		refund.ReconciliationLockedUntil = now.Add(lease)
+		r.refunds[refund.ID] = refund
+		claimed = append(claimed, refund)
+	}
+	return claimed, nil
+}
+
+// ReleasePendingRefundClaim is owner-checked so a stale worker cannot release
+// a lease that has expired and already been acquired by another worker.
+func (r *MemoryRepository) ReleasePendingRefundClaim(refundID, workerID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	refund, exists := r.refunds[refundID]
+	if exists && refund.ReconciliationLockedBy == workerID {
+		refund.ReconciliationLockedBy = ""
+		refund.ReconciliationLockedUntil = time.Time{}
+		r.refunds[refundID] = refund
+	}
+	return nil
+}
+
+// DeferPendingRefundReconciliation releases the lease and schedules a
+// persisted exponential retry after a failed reconciliation attempt.
+func (r *MemoryRepository) DeferPendingRefundReconciliation(refundID, workerID string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	refund, exists := r.refunds[refundID]
+	if !exists {
+		return ErrNotFound
+	}
+	if refund.ReconciliationLockedBy != workerID {
+		return ErrConflict
+	}
+	if refund.Status != domain.RefundPending {
+		refund.ReconciliationLockedBy = ""
+		refund.ReconciliationLockedUntil = time.Time{}
+		r.refunds[refundID] = refund
+		return nil
+	}
+	refund.ReconcileAfter = now.UTC().Add(reconciliationFailureBackoff(refund.ReconciliationFailures))
+	refund.ReconciliationFailures++
+	refund.ReconciliationLockedBy = ""
+	refund.ReconciliationLockedUntil = time.Time{}
+	r.refunds[refundID] = refund
+	return nil
+}
+
+// MarkRefundReconciliationEligible is used after the API's processor call
+// returns an ambiguous result. At that point the API is no longer attempting
+// processor completion, so the durable reservation can be recovered now.
+func (r *MemoryRepository) MarkRefundReconciliationEligible(refundID string, now time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	refund, exists := r.refunds[refundID]
+	if !exists {
+		return ErrNotFound
+	}
+	if refund.Status == domain.RefundPending && (refund.ReconcileAfter.IsZero() || now.Before(refund.ReconcileAfter)) {
+		refund.ReconcileAfter = now.UTC()
+		r.refunds[refundID] = refund
+	}
+	return nil
 }
 
 func (r *MemoryRepository) GetCaptureByPaymentIntent(paymentIntentID string) (domain.Capture, error) {

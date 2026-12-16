@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
 param(
-    [int]$BenchmarkDurationSeconds = 5,
+    [int]$BenchmarkWarmupSeconds = 3,
+    [int]$BenchmarkDurationSeconds = 10,
+    [int]$BenchmarkRepetitions = 3,
     [int[]]$BenchmarkConcurrency = @(1, 5, 10),
     [switch]$SkipUnitTests,
     [switch]$SkipBenchmarks,
@@ -12,7 +14,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
 # PayRail end-to-end runner for Windows PowerShell 5.1 / PowerShell 7.
-# Version 1.7: Explicit PostgreSQL timestamp typing and standalone cgo/race toolchain probes.
+# Version 2.0: Independent PostgreSQL migration budget, warm-up, repeated benchmark runs and median summaries.
 # It creates uniquely named disposable databases and never drops the Compose volume.
 
 $script:ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -21,6 +23,7 @@ $script:ArtifactRoot = Join-Path $script:ProjectRoot 'test-results'
 $script:ResultDir = Join-Path $script:ArtifactRoot ("run-{0}" -f $script:RunStamp)
 $script:BinDir = Join-Path $script:ProjectRoot '.payrail-e2e-bin'
 $script:Checks = New-Object 'System.Collections.ArrayList'
+$script:BenchmarkSummaries = New-Object 'System.Collections.ArrayList'
 $script:State = @{}
 $script:StartedProcesses = New-Object 'System.Collections.ArrayList'
 $script:HttpClient = $null
@@ -558,7 +561,7 @@ function Start-PayRailProcess {
     Write-RunLog ("Waiting for PayRail PID {0} on TCP port {1}, then /healthz." -f `
         $script:ApiProcess.Id, $script:ApiPort)
 
-    $deadline = (Get-Date).AddSeconds(40)
+    $deadline = (Get-Date).AddSeconds(90)
     $lastTcpListening = $false
     $lastHealthError = 'No HTTP health probe has completed yet.'
 
@@ -604,7 +607,7 @@ function Start-PayRailProcess {
         (Get-Content -LiteralPath $stderrPath -Tail 20 | Out-String).Trim()
     } else { '[stderr log missing]' }
 
-    throw ("PayRail health endpoint did not become ready within 40 seconds. PID={0}; exited={1}; TCP listening={2}; last health-check result={3}; stdout tail={4}; stderr tail={5}" -f `
+    throw ("PayRail health endpoint did not become ready within 90 seconds. PID={0}; exited={1}; TCP listening={2}; last health-check result={3}; stdout tail={4}; stderr tail={5}" -f `
         $script:ApiProcess.Id, $processExited, $lastTcpListening, $lastHealthError, $stdoutTail, $stderrTail)
 }
 
@@ -687,6 +690,17 @@ function Get-OutboxBacklogCount {
     return [int]$value
 }
 
+function Wait-ForOutboxDrain {
+    param([int]$TimeoutSeconds = 90)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $backlog = Get-OutboxBacklogCount
+    while ($backlog -gt 0 -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        $backlog = Get-OutboxBacklogCount
+    }
+    return $backlog
+}
+
 function Get-CheckSnapshot {
     # Build a plain object[] by indexed access. Do not pipeline-enumerate a
     # .NET generic collection: some Windows PowerShell 5.1 builds throw
@@ -696,6 +710,23 @@ function Get-CheckSnapshot {
         $snapshot += ,$script:Checks[$i]
     }
     return ,$snapshot
+}
+
+function Get-BenchmarkSummarySnapshot {
+    $snapshot = @()
+    for ($i = 0; $i -lt $script:BenchmarkSummaries.Count; $i++) {
+        $snapshot += ,$script:BenchmarkSummaries[$i]
+    }
+    return ,$snapshot
+}
+
+function Get-Median {
+    param([double[]]$Values)
+    if ($null -eq $Values -or $Values.Count -eq 0) { return 0.0 }
+    $sorted = @($Values | ForEach-Object { [double]$_ } | Sort-Object)
+    $middle = [int][Math]::Floor($sorted.Count / 2)
+    if (($sorted.Count % 2) -eq 1) { return [double]$sorted[$middle] }
+    return ([double]$sorted[$middle - 1] + [double]$sorted[$middle]) / 2.0
 }
 
 function Write-SummaryFiles {
@@ -713,7 +744,7 @@ function Write-SummaryFiles {
 
     $summary = [ordered]@{
         project = 'PayRail'
-        script_version = '1.7'
+        script_version = '2.0'
         started_at = $script:RunStarted.ToString('o')
         completed_at = (Get-Date).ToUniversalTime().ToString('o')
         result = $summaryResult
@@ -723,6 +754,13 @@ function Write-SummaryFiles {
         go_version = $script:GoVersion
         docker_version = $script:DockerVersion
         race_toolchain = $script:RaceToolchainSummary
+        benchmark_configuration = [ordered]@{
+            warmup_seconds = $BenchmarkWarmupSeconds
+            measurement_seconds = $BenchmarkDurationSeconds
+            repetitions = $BenchmarkRepetitions
+            concurrency = @($BenchmarkConcurrency)
+        }
+        benchmark_summaries = (Get-BenchmarkSummarySnapshot)
         checks = $allChecks
         fatal_error = $script:FatalError
     }
@@ -744,6 +782,7 @@ function Write-SummaryFiles {
     [void]$markdown.AppendLine("- Go: $($summary.go_version)")
     [void]$markdown.AppendLine("- Docker: $($summary.docker_version)")
     [void]$markdown.AppendLine("- Race toolchain: $($summary.race_toolchain)")
+    [void]$markdown.AppendLine("- Benchmark: warm-up $BenchmarkWarmupSeconds s; measurement $BenchmarkDurationSeconds s; repetitions $BenchmarkRepetitions; concurrency $($BenchmarkConcurrency -join ', ')")
     [void]$markdown.AppendLine('')
     [void]$markdown.AppendLine('| Status | Test | Details |')
     [void]$markdown.AppendLine('|---|---|---|')
@@ -773,7 +812,8 @@ function Write-SummaryFiles {
     [void]$markdown.AppendLine('- `race-toolchain-probe/`: standalone C compiler and Go cgo/race probe sources and outputs.')
     [void]$markdown.AppendLine('- `db-*.txt`: database integrity checks and row snapshots.')
     [void]$markdown.AppendLine('- `metrics.txt`: Prometheus metrics captured at the end of the run.')
-    [void]$markdown.AppendLine('- `benchmarks/*.json`: raw HTTP load-test reports.')
+    [void]$markdown.AppendLine('- `benchmarks/*.json`: raw warm-up and measurement reports for every concurrency/repetition pair.')
+    [void]$markdown.AppendLine('- `benchmark-summary.json`, `benchmark-summary.csv`: per-concurrency median and P99-range summaries.')
 
     $markdownPath = Join-Path $script:ResultDir 'summary.md'
     [System.IO.File]::WriteAllText($markdownPath, $markdown.ToString(), [System.Text.Encoding]::UTF8)
@@ -799,8 +839,14 @@ try {
     $script:DockerVersion = (& docker --version 2>&1 | Out-String).Trim()
     Add-Check -Name 'Go and Docker prerequisites' -Status PASS -Details "$($script:GoVersion); $($script:DockerVersion)"
 
-    if ($BenchmarkDurationSeconds -lt 3 -or $BenchmarkDurationSeconds -gt 300) {
-        throw 'BenchmarkDurationSeconds must be between 3 and 300 seconds.'
+    if ($BenchmarkWarmupSeconds -lt 1 -or $BenchmarkWarmupSeconds -gt 60) {
+        throw 'BenchmarkWarmupSeconds must be between 1 and 60 seconds.'
+    }
+    if ($BenchmarkDurationSeconds -lt 5 -or $BenchmarkDurationSeconds -gt 300) {
+        throw 'BenchmarkDurationSeconds must be between 5 and 300 seconds.'
+    }
+    if ($BenchmarkRepetitions -lt 2 -or $BenchmarkRepetitions -gt 10) {
+        throw 'BenchmarkRepetitions must be between 2 and 10.'
     }
     foreach ($level in $BenchmarkConcurrency) {
         if ($level -lt 1 -or $level -gt 100) { throw 'BenchmarkConcurrency values must be between 1 and 100.' }
@@ -1297,48 +1343,236 @@ ORDER BY 1;
             }
         }
         foreach ($concurrency in $BenchmarkConcurrency) {
-            $reportPath = Join-Path $script:ResultDir ("benchmarks\concurrency-{0}.json" -f $concurrency)
-            New-Item -ItemType Directory -Force -Path (Split-Path $reportPath -Parent) | Out-Null
-            $benchLog = Join-Path $script:ResultDir ("loadtest-{0}.log" -f $concurrency)
-            $benchOK = Invoke-NativeCommand -Name "HTTP load test process concurrency $concurrency" -Executable $loadtestExe `
-                -Arguments @('-base-url', $script:ApiBase, '-duration', ("{0}s" -f $BenchmarkDurationSeconds), '-concurrency', [string]$concurrency, '-amount', '49900', '-currency', 'INR', '-json', $reportPath) `
-                -OutputFile $benchLog -AllowFailure
-            $report = $null
-            $reportValid = $false
-            if (Test-Path $reportPath) {
-                try {
-                    $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-                    if ($null -ne $report -and $null -ne $report.successful_payments -and $null -ne $report.failed_payments) {
-                        $reportValid = $true
-                        Add-Check -Name "Load report generated at concurrency $concurrency" -Status PASS -Details ("{0} successful payments; {1} failed; measured {2}s; drain {3}s" -f $report.successful_payments, $report.failed_payments, $report.actual_duration_seconds, $report.drain_duration_seconds)
+            $repeatResults = New-Object 'System.Collections.ArrayList'
+
+            for ($repetition = 1; $repetition -le $BenchmarkRepetitions; $repetition++) {
+                $warmupReportPath = Join-Path $script:ResultDir ("benchmarks\concurrency-{0}-repeat-{1}-warmup.json" -f $concurrency, $repetition)
+                $measurementReportPath = Join-Path $script:ResultDir ("benchmarks\concurrency-{0}-repeat-{1}-measurement.json" -f $concurrency, $repetition)
+                New-Item -ItemType Directory -Force -Path (Split-Path $warmupReportPath -Parent) | Out-Null
+
+                # Warm-up is a separate load-test process. Drain its outbox
+                # before measurement so asynchronous warm-up work cannot
+                # overlap and contaminate the measured phase.
+                $warmupLog = Join-Path $script:ResultDir ("loadtest-{0}-repeat-{1}-warmup.log" -f $concurrency, $repetition)
+                $warmupOK = Invoke-NativeCommand -Name "HTTP warm-up process concurrency $concurrency repetition $repetition" -Executable $loadtestExe `
+                    -Arguments @('-base-url', $script:ApiBase, '-duration', ("{0}s" -f $BenchmarkWarmupSeconds), '-concurrency', [string]$concurrency, '-amount', '49900', '-currency', 'INR', '-json', $warmupReportPath) `
+                    -OutputFile $warmupLog -AllowFailure
+                $warmupReport = $null
+                $warmupReportValid = $false
+                $warmupPassed = $false
+                if (Test-Path $warmupReportPath) {
+                    try {
+                        $warmupReport = Get-Content -LiteralPath $warmupReportPath -Raw | ConvertFrom-Json
+                        if ($null -ne $warmupReport -and $null -ne $warmupReport.successful_payments -and $null -ne $warmupReport.failed_payments) {
+                            $warmupReportValid = $true
+                            Add-Check -Name "Warm-up report generated at concurrency $concurrency repetition $repetition" -Status PASS -Details ("{0} successful; {1} failed; measured {2}s; drain {3}s" -f $warmupReport.successful_payments, $warmupReport.failed_payments, $warmupReport.actual_duration_seconds, $warmupReport.drain_duration_seconds)
+                        }
+                        else {
+                            Add-Check -Name "Warm-up report generated at concurrency $concurrency repetition $repetition" -Status FAIL -Details 'Warm-up JSON is missing required payment counts.'
+                        }
+                    }
+                    catch {
+                        Add-Check -Name "Warm-up report generated at concurrency $concurrency repetition $repetition" -Status FAIL -Details ("Warm-up report could not be parsed: {0}" -f $_.Exception.Message)
+                    }
+                }
+                else {
+                    Add-Check -Name "Warm-up report generated at concurrency $concurrency repetition $repetition" -Status FAIL -Details 'The warm-up process did not create its JSON report.'
+                }
+                if ($warmupReportValid -and $warmupOK -and [uint64]$warmupReport.failed_payments -eq 0 -and [int]$warmupReport.successful_payments -gt 0) {
+                    $warmupPassed = $true
+                    Add-Check -Name "Warm-up completed without failed payments at concurrency $concurrency repetition $repetition" -Status PASS
+                }
+                else {
+                    $warmupDetails = if ($warmupReportValid) { "Process success: $warmupOK; successful: $($warmupReport.successful_payments); failed: $($warmupReport.failed_payments)" } else { "Process success: $warmupOK; report valid: False" }
+                    Add-Check -Name "Warm-up completed without failed payments at concurrency $concurrency repetition $repetition" -Status FAIL -Details $warmupDetails
+                }
+
+                $warmupDrainPassed = $false
+                if ($warmupPassed) {
+                    $warmupDrainPassed = Invoke-Stage -Name "Warm-up outbox drained before measurement at concurrency $concurrency repetition $repetition" -Action {
+                        $warmupBacklog = Wait-ForOutboxDrain -TimeoutSeconds 90
+                        $warmupBacklog | Out-File -LiteralPath (Join-Path $script:ResultDir ("outbox-warmup-{0}-repeat-{1}.txt" -f $concurrency, $repetition)) -Encoding UTF8
+                        Assert-Equal $warmupBacklog 0 'Warm-up outbox backlog before measurement.'
+                    }
+                }
+                else {
+                    Add-Check -Name "Warm-up outbox drained before measurement at concurrency $concurrency repetition $repetition" -Status FAIL -Details 'Skipped because the warm-up phase did not pass.'
+                }
+
+                $benchOK = $false
+                $report = $null
+                $reportValid = $false
+                if ($warmupPassed -and $warmupDrainPassed) {
+                    $benchLog = Join-Path $script:ResultDir ("loadtest-{0}-repeat-{1}-measurement.log" -f $concurrency, $repetition)
+                    $benchOK = Invoke-NativeCommand -Name "HTTP measurement process concurrency $concurrency repetition $repetition" -Executable $loadtestExe `
+                        -Arguments @('-base-url', $script:ApiBase, '-duration', ("{0}s" -f $BenchmarkDurationSeconds), '-concurrency', [string]$concurrency, '-amount', '49900', '-currency', 'INR', '-json', $measurementReportPath) `
+                        -OutputFile $benchLog -AllowFailure
+                    if (Test-Path $measurementReportPath) {
+                        try {
+                            $report = Get-Content -LiteralPath $measurementReportPath -Raw | ConvertFrom-Json
+                            if ($null -ne $report -and $null -ne $report.successful_payments -and $null -ne $report.failed_payments -and $null -ne $report.p50_ms -and $null -ne $report.p95_ms -and $null -ne $report.p99_ms) {
+                                $reportValid = $true
+                                Add-Check -Name "Measurement report generated at concurrency $concurrency repetition $repetition" -Status PASS -Details ("{0} successful; {1} failed; measured {2}s; drain {3}s" -f $report.successful_payments, $report.failed_payments, $report.actual_duration_seconds, $report.drain_duration_seconds)
+                            }
+                            else {
+                                Add-Check -Name "Measurement report generated at concurrency $concurrency repetition $repetition" -Status FAIL -Details 'Measurement JSON is missing required latency or payment-count fields.'
+                            }
+                        }
+                        catch {
+                            Add-Check -Name "Measurement report generated at concurrency $concurrency repetition $repetition" -Status FAIL -Details ("Measurement report could not be parsed: {0}" -f $_.Exception.Message)
+                        }
                     }
                     else {
-                        Add-Check -Name "Load report generated at concurrency $concurrency" -Status FAIL -Details 'Report JSON is missing required successful_payments or failed_payments fields.'
+                        Add-Check -Name "Measurement report generated at concurrency $concurrency repetition $repetition" -Status FAIL -Details 'The measurement process did not create its JSON report.'
                     }
                 }
-                catch {
-                    Add-Check -Name "Load report generated at concurrency $concurrency" -Status FAIL -Details ("Report exists but could not be parsed: {0}" -f $_.Exception.Message)
+                else {
+                    Add-Check -Name "Measurement report generated at concurrency $concurrency repetition $repetition" -Status FAIL -Details 'Measurement skipped because warm-up or its outbox drain failed.'
+                }
+
+                $repeatPassed = $false
+                if ($reportValid) {
+                    $repeatPassed = $warmupPassed -and $warmupDrainPassed -and $benchOK -and [uint64]$report.failed_payments -eq 0 -and [int]$report.successful_payments -gt 0
+                }
+                if ($repeatPassed) {
+                    Add-Check -Name "Benchmark repetition $repetition has zero failures at concurrency $concurrency" -Status PASS
+                }
+                else {
+                    $measureDetails = if ($reportValid) { "Process success: $benchOK; measurement successes: $($report.successful_payments); measurement failures: $($report.failed_payments)" } else { 'Measurement report valid: False' }
+                    Add-Check -Name "Benchmark repetition $repetition has zero failures at concurrency $concurrency" -Status FAIL -Details ("Warm-up passed: {0}; warm-up outbox drained: {1}; {2}" -f $warmupPassed, $warmupDrainPassed, $measureDetails)
+                }
+
+                [void]$repeatResults.Add([pscustomobject]@{
+                    repetition = $repetition
+                    warmup_report_valid = $warmupReportValid
+                    warmup_process_success = $warmupOK
+                    warmup_passed = $warmupPassed
+                    warmup_outbox_drained = $warmupDrainPassed
+                    warmup_report = $warmupReport
+                    report_valid = $reportValid
+                    process_success = $benchOK
+                    passed = $repeatPassed
+                    report = $report
+                })
+            }
+
+            $validReports = @()
+            $throughputs = @()
+            $p50Values = @()
+            $p95Values = @()
+            $p99Values = @()
+            $createP99Values = @()
+            $confirmP99Values = @()
+            $drainValues = @()
+            $successfulTotal = [int64]0
+            $failedTotal = [int64]0
+            $warmupSuccessfulTotal = [int64]0
+            $warmupFailedTotal = [int64]0
+            foreach ($entry in $repeatResults) {
+                if ($entry.warmup_report_valid) {
+                    $warmupSuccessfulTotal += [int64]$entry.warmup_report.successful_payments
+                    $warmupFailedTotal += [int64]$entry.warmup_report.failed_payments
+                }
+                if ($entry.report_valid) {
+                    $r = $entry.report
+                    $validReports += $r
+                    $throughputs += [double]$r.payments_per_second
+                    $p50Values += [double]$r.p50_ms
+                    $p95Values += [double]$r.p95_ms
+                    $p99Values += [double]$r.p99_ms
+                    $createP99Values += [double]$r.create_p99_ms
+                    $confirmP99Values += [double]$r.confirm_p99_ms
+                    $drainValues += [double]$r.drain_duration_seconds
+                    $successfulTotal += [int64]$r.successful_payments
+                    $failedTotal += [int64]$r.failed_payments
                 }
             }
+
+            $medianThroughput = $null
+            $medianP50 = $null
+            $medianP95 = $null
+            $medianP99 = $null
+            $medianCreateP99 = $null
+            $medianConfirmP99 = $null
+            $medianDrain = $null
+            $p99Min = $null
+            $p99Max = $null
+            if ($validReports.Count -gt 0) {
+                $medianThroughput = Get-Median -Values ([double[]]$throughputs)
+                $medianP50 = Get-Median -Values ([double[]]$p50Values)
+                $medianP95 = Get-Median -Values ([double[]]$p95Values)
+                $medianP99 = Get-Median -Values ([double[]]$p99Values)
+                $medianCreateP99 = Get-Median -Values ([double[]]$createP99Values)
+                $medianConfirmP99 = Get-Median -Values ([double[]]$confirmP99Values)
+                $medianDrain = Get-Median -Values ([double[]]$drainValues)
+                $p99Min = [double](($p99Values | Measure-Object -Minimum).Minimum)
+                $p99Max = [double](($p99Values | Measure-Object -Maximum).Maximum)
+            }
+
+            $perRun = @()
+            foreach ($entry in $repeatResults) {
+                if ($entry.report_valid) {
+                    $r = $entry.report
+                    $warmupPaymentCount = if ($entry.warmup_report_valid) { $entry.warmup_report.successful_payments } else { 0 }
+                    $warmupFailureCount = if ($entry.warmup_report_valid) { $entry.warmup_report.failed_payments } else { 'unknown' }
+                    $perRun += [pscustomobject]@{
+                        repetition = $entry.repetition
+                        run_id = $r.run_id
+                        warmup_successful_payments = $warmupPaymentCount
+                        warmup_failed_payments = $warmupFailureCount
+                        warmup_outbox_drained = $entry.warmup_outbox_drained
+                        successful_payments = $r.successful_payments
+                        failed_payments = $r.failed_payments
+                        payments_per_second = $r.payments_per_second
+                        p50_ms = $r.p50_ms
+                        p95_ms = $r.p95_ms
+                        p99_ms = $r.p99_ms
+                        create_p99_ms = $r.create_p99_ms
+                        confirm_p99_ms = $r.confirm_p99_ms
+                        drain_duration_seconds = $r.drain_duration_seconds
+                        passed = $entry.passed
+                    }
+                }
+            }
+
+            $benchmarkSummary = [pscustomobject]@{
+                concurrency = $concurrency
+                repetitions_requested = $BenchmarkRepetitions
+                repetitions_valid = $validReports.Count
+                repetitions_passed = @($repeatResults | Where-Object { $_.passed }).Count
+                warmup_seconds = $BenchmarkWarmupSeconds
+                measurement_seconds = $BenchmarkDurationSeconds
+                warmup_successful_payments_total = $warmupSuccessfulTotal
+                warmup_failed_payments_total = $warmupFailedTotal
+                successful_payments_total = $successfulTotal
+                failed_payments_total = $failedTotal
+                median_payments_per_second = $medianThroughput
+                median_p50_ms = $medianP50
+                median_p95_ms = $medianP95
+                median_p99_ms = $medianP99
+                median_create_p99_ms = $medianCreateP99
+                median_confirm_p99_ms = $medianConfirmP99
+                median_drain_seconds = $medianDrain
+                p99_min_ms = $p99Min
+                p99_max_ms = $p99Max
+                runs = $perRun
+            }
+            [void]$script:BenchmarkSummaries.Add($benchmarkSummary)
+
+            if (@($repeatResults | Where-Object { $_.passed }).Count -eq $BenchmarkRepetitions -and $validReports.Count -eq $BenchmarkRepetitions) {
+                Add-Check -Name "Benchmark repetitions completed with zero failures at concurrency $concurrency" -Status PASS -Details ("{0} repetitions; median {1} payments/sec; median P99 {2} ms (range {3}-{4} ms); median drain {5}s" -f $BenchmarkRepetitions, [Math]::Round($medianThroughput, 2), [Math]::Round($medianP99, 2), [Math]::Round($p99Min, 2), [Math]::Round($p99Max, 2), [Math]::Round($medianDrain, 3))
+            }
             else {
-                Add-Check -Name "Load report generated at concurrency $concurrency" -Status FAIL -Details 'The load-test process did not create its JSON report.'
-            }
-            if ($reportValid) {
-                $failedCount = [uint64]$report.failed_payments
-                $successfulCount = [int]$report.successful_payments
-            }
-            else {
-                $failedCount = [uint64]::MaxValue
-                $successfulCount = 0
-            }
-            if ($reportValid -and $benchOK -and $failedCount -eq 0 -and $successfulCount -gt 0) {
-                Add-Check -Name "Benchmark completed with zero failed payments at concurrency $concurrency" -Status PASS -Details ("{0} payments/sec; P99 {1} ms" -f [Math]::Round($report.payments_per_second, 2), $report.p99_ms)
-            }
-            else {
-                $displayFailedCount = if ($reportValid) { [string]$report.failed_payments } else { 'unknown (invalid report)' }
-                Add-Check -Name "Benchmark completed with zero failed payments at concurrency $concurrency" -Status FAIL -Details ("Process success: {0}; failed payments: {1}" -f $benchOK, $displayFailedCount)
+                Add-Check -Name "Benchmark repetitions completed with zero failures at concurrency $concurrency" -Status FAIL -Details ("{0}/{1} repetitions passed; valid measurement reports: {2}" -f @($repeatResults | Where-Object { $_.passed }).Count, $BenchmarkRepetitions, $validReports.Count)
             }
         }
+
+        $benchmarkSummaryPath = Join-Path $script:ResultDir 'benchmark-summary.json'
+        $benchmarkSummaryJson = ConvertTo-Json -InputObject (Get-BenchmarkSummarySnapshot) -Depth 20
+        [System.IO.File]::WriteAllText($benchmarkSummaryPath, $benchmarkSummaryJson, [System.Text.Encoding]::UTF8)
+        $benchmarkCSVPath = Join-Path $script:ResultDir 'benchmark-summary.csv'
+        $benchmarkCSV = $script:BenchmarkSummaries | Select-Object concurrency, repetitions_requested, repetitions_passed, successful_payments_total, failed_payments_total, median_payments_per_second, median_p50_ms, median_p95_ms, median_p99_ms, median_create_p99_ms, median_confirm_p99_ms, median_drain_seconds, p99_min_ms, p99_max_ms | ConvertTo-Csv -NoTypeInformation
+        [System.IO.File]::WriteAllLines($benchmarkCSVPath, [string[]]$benchmarkCSV, [System.Text.Encoding]::UTF8)
     }
     else {
         Add-Check -Name 'HTTP load-test sweep' -Status SKIP -Details 'Skipped by -SkipBenchmarks.'
@@ -1347,12 +1581,7 @@ ORDER BY 1;
     # Allow the transactional outbox dispatcher to catch up with the load-test
     # event burst before terminating PayRail. A non-empty backlog is a failure.
     $null = Invoke-Stage -Name 'Outbox pending/processing count reaches zero' -Action {
-        $drainDeadline = (Get-Date).AddSeconds(90)
-        $backlog = Get-OutboxBacklogCount
-        while ($backlog -gt 0 -and (Get-Date) -lt $drainDeadline) {
-            Start-Sleep -Milliseconds 1000
-            $backlog = Get-OutboxBacklogCount
-        }
+        $backlog = Wait-ForOutboxDrain -TimeoutSeconds 90
         $backlog | Out-File -LiteralPath (Join-Path $script:ResultDir 'outbox-backlog-final.txt') -Encoding UTF8
         Assert-Equal $backlog 0 'Transactional outbox backlog after drain window'
     }
@@ -1363,6 +1592,32 @@ ORDER BY 1;
         $processingSQL = "SELECT COUNT(*) FROM payment_intents WHERE status='processing';"
         $processingCount = Invoke-DbQuery -Database $script:DatabaseName -SQL $processingSQL -Name 'processing-payment-intents-after-load' -Scalar
         Assert-Equal $processingCount 0 'Processing PaymentIntents remain after benchmark and drain.'
+    }
+
+    # Refund reservations are also reconciled through durable claims. All
+    # response-loss cases in this suite should have completed before shutdown.
+    $null = Invoke-Stage -Name 'No pending refunds remain after reconciliation and drain' -Action {
+        $pendingRefundSQL = "SELECT COUNT(*) FROM refunds WHERE status='pending';"
+        $pendingRefundCount = Invoke-DbQuery -Database $script:DatabaseName -SQL $pendingRefundSQL -Name 'pending-refunds-after-load' -Scalar
+        Assert-Equal $pendingRefundCount 0 'Pending refunds remain after reconciliation and drain.'
+    }
+
+    # A passing HTTP response and balanced ledger are not enough if the worker
+    # repeatedly logs failed attempts. Check the structured service logs too.
+    $null = Invoke-Stage -Name 'No unexpected reconciliation worker errors' -Action {
+        $logPaths = @(
+            (Join-Path $script:ResultDir 'payrail-initial.stdout.log'),
+            (Join-Path $script:ResultDir 'payrail-restarted.stdout.log')
+        ) | Where-Object { Test-Path -LiteralPath $_ }
+        $logPaths = @($logPaths)
+        $reconciliationErrors = @()
+        if ($logPaths.Count -gt 0) {
+            $reconciliationErrors = @(Select-String -Path $logPaths -Pattern '"msg"\s*:\s*"reconciliation pass failed"' -ErrorAction SilentlyContinue)
+        }
+        if ($reconciliationErrors.Count -gt 0) {
+            $details = ($reconciliationErrors | ForEach-Object { $_.Line }) -join "`n"
+            throw "PayRail logged $($reconciliationErrors.Count) reconciliation worker errors:`n$details"
+        }
     }
 
     # Re-check the financial invariant after load-test traffic has added more captures.
@@ -1382,6 +1637,8 @@ ORDER BY 1;
 SELECT id, customer_id, amount, amount_received, amount_refunded, amount_refund_pending, status, version, reconcile_after, reconciliation_failures, reconciliation_locked_by, reconciliation_locked_until
 FROM payment_intents ORDER BY created_at DESC LIMIT 50;
 SELECT id, payment_intent_id, processor_capture_id, amount, captured_at FROM captures ORDER BY captured_at DESC LIMIT 50;
+SELECT id, payment_intent_id, status, reconcile_after, reconciliation_failures, reconciliation_locked_by, reconciliation_locked_until
+FROM refunds ORDER BY created_at DESC LIMIT 50;
 SELECT id, status, pending_capture_amount, reconcile_after, reconciliation_failures, reconciliation_locked_by, reconciliation_locked_until
 FROM payment_intents WHERE status='processing' ORDER BY reconcile_after, id;
 SELECT event_type, status, COUNT(*) FROM outbox_events GROUP BY event_type, status ORDER BY event_type, status;
@@ -1458,7 +1715,7 @@ finally {
             $fallbackChecks = Get-CheckSnapshot
             $fallbackSummary = [ordered]@{
                 project = 'PayRail'
-                script_version = '1.7'
+                script_version = '2.0'
                 started_at = $script:RunStarted.ToString('o')
                 completed_at = (Get-Date).ToUniversalTime().ToString('o')
                 result = 'FAIL_OR_PARTIAL'
@@ -1466,6 +1723,13 @@ finally {
                 test_database = $script:DatabaseName
                 integration_test_database = $script:IntegrationDatabaseName
                 race_toolchain = $script:RaceToolchainSummary
+                benchmark_configuration = [ordered]@{
+                    warmup_seconds = $BenchmarkWarmupSeconds
+                    measurement_seconds = $BenchmarkDurationSeconds
+                    repetitions = $BenchmarkRepetitions
+                    concurrency = @($BenchmarkConcurrency)
+                }
+                benchmark_summaries = (Get-BenchmarkSummarySnapshot)
                 checks = $fallbackChecks
                 fatal_error = $script:FatalError
             }

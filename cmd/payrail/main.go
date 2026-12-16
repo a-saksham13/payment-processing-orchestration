@@ -39,7 +39,10 @@ func main() {
 		host = "127.0.0.1"
 	}
 
-	startupCtx, startupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// Keep the outer startup context longer than the repository's sequential
+	// ping and migration budgets. Otherwise this parent deadline would silently
+	// truncate the repository's migration timeout.
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), store.PostgresInitializationTimeout)
 	defer startupCancel()
 
 	var repository store.Repository

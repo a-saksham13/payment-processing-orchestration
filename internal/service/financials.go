@@ -11,6 +11,8 @@ import (
 	"github.com/example/payrail/internal/store"
 )
 
+const refundOperationGracePeriod = 30 * time.Second
+
 type FinancialService struct {
 	repo      store.Repository
 	processor processor.PaymentProcessor
@@ -61,7 +63,12 @@ func (s *FinancialService) CreateRefund(ctx context.Context, paymentIntentID str
 		MerchantID: intent.MerchantID, Amount: amount, Currency: intent.Currency,
 		Status: domain.RefundPending, Reason: reason,
 		PendingReserved: pendingReserved, AvailableReserved: availableReserved,
-		CreatedAt: now, UpdatedAt: now,
+		// A pending reservation is durable before the processor call begins.
+		// Give the API operation time to finish before a background worker is
+		// allowed to recover it. Ambiguous outcomes are made eligible as soon
+		// as the API call returns below.
+		ReconcileAfter: now.Add(refundOperationGracePeriod),
+		CreatedAt:      now, UpdatedAt: now,
 	}
 	reserveJournal := domain.LedgerJournalEntry{
 		ID: newID("je"), MerchantID: intent.MerchantID,
@@ -86,12 +93,22 @@ func (s *FinancialService) CreateRefund(ctx context.Context, paymentIntentID str
 	if processorErr != nil {
 		// An error can mean the outcome is unknown. Keep the reservation pending
 		// rather than incorrectly releasing funds or declaring a failure.
+		if scheduleErr := s.repo.MarkRefundReconciliationEligible(refund.ID, s.now().UTC()); scheduleErr != nil {
+			return refund, Internal("refund outcome is unknown and reconciliation could not be scheduled")
+		}
+		current, readErr := s.repo.GetRefund(refund.ID)
+		if readErr == nil {
+			return current, nil
+		}
 		return refund, nil
 	}
 
 	if err := s.completeRefund(refund, processorResult); err != nil {
 		// The external processor may already have completed. The pending local
 		// record is intentionally retained for a future reconciliation pass.
+		if scheduleErr := s.repo.MarkRefundReconciliationEligible(refund.ID, s.now().UTC()); scheduleErr != nil {
+			return refund, Internal("processor refund may have completed and reconciliation could not be scheduled")
+		}
 		return refund, Internal("processor refund may have completed, but PayRail could not finalize its local records")
 	}
 	return s.repo.GetRefund(refund.ID)
@@ -105,7 +122,9 @@ func (s *FinancialService) ReconcilePendingRefund(ctx context.Context, refundID 
 		return false, MapStoreError(err, "refund")
 	}
 	if refund.Status != domain.RefundPending {
-		return false, nil
+		// The API path may have completed the refund after the worker claimed
+		// it. Treat an already-succeeded refund as resolved, not as an error.
+		return refund.Status == domain.RefundSucceeded, nil
 	}
 	lookup, err := s.processor.LookupRefund(ctx, refund.ID)
 	if err != nil {

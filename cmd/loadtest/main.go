@@ -162,12 +162,15 @@ func main() {
 // then waits for workflows already in progress to finish under their own
 // bounded contexts. The returned measurement excludes setup and drain time.
 func runPhase(api *client, phaseRunID, customerRunID string, paymentMethods []string, cfg config, duration time.Duration) phaseResult {
-	ctx, cancel := context.WithTimeout(context.Background(), duration)
-	defer cancel()
 	results := make(chan workerResult, len(paymentMethods))
 	ready := sync.WaitGroup{}
 	ready.Add(len(paymentMethods))
 	start := make(chan struct{})
+	// Assign the phase context only after every worker is ready. Closing start
+	// then publishes the context to the waiting workers and starts the timer
+	// immediately before the measured window begins.
+	var ctx context.Context
+	var cancel context.CancelFunc
 
 	for workerID, paymentMethodID := range paymentMethods {
 		go func(workerID int, methodID string) {
@@ -177,6 +180,8 @@ func runPhase(api *client, phaseRunID, customerRunID string, paymentMethods []st
 		}(workerID, paymentMethodID)
 	}
 	ready.Wait()
+	ctx, cancel = context.WithTimeout(context.Background(), duration)
+	defer cancel()
 	started := time.Now()
 	close(start)
 	<-ctx.Done()

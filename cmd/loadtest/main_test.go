@@ -138,8 +138,12 @@ func TestWarmupAndMeasurementAreSeparateAndReportComponentLatencies(t *testing.T
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/v1/payment_intents":
+			// Keep the synthetic request slower than the timer's effective
+			// resolution on Windows so component-latency assertions are stable.
+			time.Sleep(2 * time.Millisecond)
 			_ = json.NewEncoder(w).Encode(paymentIntentResponse{ID: "pi_phase", Status: "requires_confirmation"})
 		case strings.HasSuffix(r.URL.Path, "/confirm"):
+			time.Sleep(2 * time.Millisecond)
 			_ = json.NewEncoder(w).Encode(paymentIntentResponse{ID: "pi_phase", Status: "succeeded"})
 		default:
 			http.NotFound(w, r)
